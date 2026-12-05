@@ -24,6 +24,7 @@ import (
 	"strings"
 	"time"
 
+	grafanaclient "github.com/grafana/grafana-operator/v5/controllers/client"
 	"github.com/grafana/grafana-operator/v5/controllers/config"
 	"github.com/grafana/grafana-operator/v5/controllers/metrics"
 	"github.com/grafana/grafana-operator/v5/controllers/reconcilers"
@@ -99,6 +100,8 @@ func (r *GrafanaReconciler) reconcile(ctx context.Context, req ctrl.Request) (ct
 	err := r.Get(ctx, req.NamespacedName, cr)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
+			grafanaclient.ForgetInstance(req.NamespacedName)
+
 			return ctrl.Result{}, nil
 		}
 
