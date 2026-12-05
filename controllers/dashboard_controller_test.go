@@ -17,12 +17,16 @@ limitations under the License.
 package controllers
 
 import (
+	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"testing"
 	"time"
 	"uuid"
 
+	genapi "github.com/grafana/grafana-openapi-client-go/client"
 	"github.com/grafana/grafana-openapi-client-go/client/dashboards"
 	"github.com/grafana/grafana-openapi-client-go/models"
 	"github.com/grafana/grafana-operator/v5/api/v1beta1"
@@ -640,6 +644,190 @@ var _ = Describe("Dashboard Reconciler", Ordered, func() {
 		require.NoError(t, err)
 	})
 })
+
+func TestGrafanaDashboardReconcilerGetRemoteDashboard(t *testing.T) {
+	const (
+		uid       = "myuid"
+		otherUID  = "otheruid"
+		title     = "title"
+		folderUID = "folder"
+		pageSize  = 1000
+	)
+
+	hit := func(uid, title, folderUID string) *models.Hit {
+		return &models.Hit{UID: uid, Title: title, FolderUID: folderUID}
+	}
+
+	fullPage := make([]*models.Hit, pageSize)
+	for i := range fullPage {
+		fullPage[i] = hit(fmt.Sprintf("filler-%d", i), "filler", folderUID)
+	}
+
+	tests := []struct {
+		name string
+		// uid -> status code returned by GET /api/dashboards/uid/<uid>
+		dashboards map[string]int
+		// pages returned by GET /api/search, a nil map fails the request
+		search        map[int][]*models.Hit
+		searchByTitle bool
+		wantUID       string
+		wantErr       bool
+		wantRequests  []string
+	}{
+		{
+			name:          "found by uid without searching",
+			dashboards:    map[string]int{uid: http.StatusOK},
+			search:        map[int][]*models.Hit{1: {hit(otherUID, title, folderUID), hit(uid, title, folderUID)}},
+			searchByTitle: true,
+			wantUID:       uid,
+			wantRequests:  []string{"/api/dashboards/uid/" + uid},
+		},
+		{
+			name:          "falls back to search by title in folder",
+			dashboards:    map[string]int{otherUID: http.StatusOK},
+			search:        map[int][]*models.Hit{1: {hit("unrelated", title, "elsewhere"), hit(otherUID, title, folderUID)}},
+			searchByTitle: true,
+			wantUID:       otherUID,
+			wantRequests:  []string{"/api/dashboards/uid/" + uid, "/api/search?page=1", "/api/dashboards/uid/" + otherUID},
+		},
+		{
+			name:          "search continues past a full page",
+			dashboards:    map[string]int{otherUID: http.StatusOK},
+			search:        map[int][]*models.Hit{1: fullPage, 2: {hit(otherUID, title, folderUID)}},
+			searchByTitle: true,
+			wantUID:       otherUID,
+			wantRequests:  []string{"/api/dashboards/uid/" + uid, "/api/search?page=1", "/api/search?page=2", "/api/dashboards/uid/" + otherUID},
+		},
+		{
+			name:          "not found by uid or search",
+			search:        map[int][]*models.Hit{1: {hit("unrelated", title, "elsewhere"), hit("unrelated2", "other title", folderUID)}},
+			searchByTitle: true,
+			wantRequests:  []string{"/api/dashboards/uid/" + uid, "/api/search?page=1"},
+		},
+		{
+			name:          "search hit removed before it is fetched",
+			search:        map[int][]*models.Hit{1: {hit(otherUID, title, folderUID)}},
+			searchByTitle: true,
+			wantRequests:  []string{"/api/dashboards/uid/" + uid, "/api/search?page=1", "/api/dashboards/uid/" + otherUID},
+		},
+		{
+			name:         "not found by uid with search disabled",
+			search:       map[int][]*models.Hit{1: {hit(otherUID, title, folderUID)}},
+			wantRequests: []string{"/api/dashboards/uid/" + uid},
+		},
+		{
+			name:          "error fetching by uid does not trigger search",
+			dashboards:    map[string]int{uid: http.StatusInternalServerError},
+			search:        map[int][]*models.Hit{1: {hit(otherUID, title, folderUID)}},
+			searchByTitle: true,
+			wantErr:       true,
+			wantRequests:  []string{"/api/dashboards/uid/" + uid},
+		},
+		{
+			name:          "error searching",
+			searchByTitle: true,
+			wantErr:       true,
+			wantRequests:  []string{"/api/dashboards/uid/" + uid, "/api/search?page=1"},
+		},
+		{
+			name:          "error fetching search hit",
+			dashboards:    map[string]int{otherUID: http.StatusInternalServerError},
+			search:        map[int][]*models.Hit{1: {hit(otherUID, title, folderUID)}},
+			searchByTitle: true,
+			wantErr:       true,
+			wantRequests:  []string{"/api/dashboards/uid/" + uid, "/api/search?page=1", "/api/dashboards/uid/" + otherUID},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var requests []string
+
+			writeJSON := func(w http.ResponseWriter, status int, body any) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(status)
+				assert.NoError(t, json.NewEncoder(w).Encode(body))
+			}
+
+			mux := http.NewServeMux()
+
+			mux.HandleFunc("GET /api/dashboards/uid/{uid}", func(w http.ResponseWriter, req *http.Request) {
+				requests = append(requests, req.URL.Path)
+
+				status, ok := tt.dashboards[req.PathValue("uid")]
+				if !ok {
+					status = http.StatusNotFound
+				}
+
+				if status != http.StatusOK {
+					writeJSON(w, status, map[string]string{"message": http.StatusText(status)})
+					return
+				}
+
+				writeJSON(w, status, models.DashboardFullWithMeta{
+					Dashboard: map[string]any{"uid": req.PathValue("uid"), "title": title},
+					Meta:      &models.DashboardMeta{FolderUID: folderUID},
+				})
+			})
+
+			mux.HandleFunc("GET /api/search", func(w http.ResponseWriter, req *http.Request) {
+				query := req.URL.Query()
+				requests = append(requests, req.URL.Path+"?page="+query.Get("page"))
+
+				assert.Equal(t, "dash-db", query.Get("type"))
+				assert.Equal(t, strconv.Itoa(pageSize), query.Get("limit"))
+
+				if tt.search == nil {
+					writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "search failed"})
+					return
+				}
+
+				page, err := strconv.Atoi(query.Get("page"))
+				assert.NoError(t, err)
+
+				hits := tt.search[page]
+				if hits == nil {
+					hits = []*models.Hit{}
+				}
+
+				writeJSON(w, http.StatusOK, hits)
+			})
+
+			ts := httptest.NewServer(mux)
+			defer ts.Close()
+
+			gClient := genapi.NewHTTPClientWithConfig(nil, &genapi.TransportConfig{
+				Schemes:  []string{"http"},
+				BasePath: "/api",
+				Host:     ts.Listener.Addr().String(),
+			})
+
+			r := &GrafanaDashboardReconciler{}
+
+			gotUID, got, err := r.getRemoteDashboard(gClient, uid, title, folderUID, tt.searchByTitle)
+
+			assert.Equal(t, tt.wantRequests, requests)
+
+			if tt.wantErr {
+				require.Error(t, err)
+				assert.Nil(t, got)
+
+				return
+			}
+
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantUID, gotUID)
+
+			if tt.wantUID == "" {
+				assert.Nil(t, got)
+				return
+			}
+
+			require.NotNil(t, got)
+			assert.Equal(t, folderUID, got.Payload.Meta.FolderUID)
+		})
+	}
+}
 
 func TestGrafanaDashboardReconcilerMatchesStateInGrafana(t *testing.T) {
 	const uid = "myuid"
