@@ -3,9 +3,15 @@ package controllers
 import (
 	"context"
 	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/grafana/grafana-operator/v5/api/v1beta1"
+	grafanaclient "github.com/grafana/grafana-operator/v5/controllers/client"
 	"github.com/grafana/grafana-operator/v5/pkg/tk8s"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -375,4 +381,42 @@ func TestGrafanaReconcileRetryOnConflict(t *testing.T) {
 	_, err = r.Reconcile(ctx, req)
 	require.NoError(t, err)
 	assert.Equal(t, 2, grafanaInterceptCnt, "Retrying more than once is expected")
+}
+
+func TestGrafanaReconcileDeletedInstanceReleasesConnections(t *testing.T) {
+	var closed atomic.Int32
+
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateClosed {
+			closed.Add(1)
+		}
+	}
+	srv.Start()
+	t.Cleanup(srv.Close)
+
+	cr := &v1beta1.Grafana{Namespace: "default", Name: "deleted-instance", UID: "deleted-instance-uid"}
+	cl := tk8s.GetFakeClient(t)
+	require.NoError(t, v1beta1.AddToScheme(cl.Scheme()))
+
+	httpClient, err := grafanaclient.NewHTTPClient(t.Context(), cl, cr)
+	require.NoError(t, err)
+
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL, http.NoBody)
+	require.NoError(t, err)
+
+	resp, err := httpClient.Do(req)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+
+	require.Never(t, func() bool { return closed.Load() != 0 }, 100*time.Millisecond, 10*time.Millisecond, "connection is kept for reuse")
+
+	r := GrafanaReconciler{Client: cl, Scheme: cl.Scheme()}
+
+	_, err = r.Reconcile(t.Context(), tk8s.GetRequest(t, cr))
+	require.NoError(t, err)
+
+	require.Eventually(t, func() bool { return closed.Load() == 1 }, 5*time.Second, 10*time.Millisecond)
 }

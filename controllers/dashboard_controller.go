@@ -502,19 +502,19 @@ func preventProhibitedPatch(log logr.Logger, dashboardModel map[string]any, fiel
 func (r *GrafanaDashboardReconciler) reconcilePublicSharing(ctx context.Context, grafana *v1beta1.Grafana, cr *v1beta1.GrafanaDashboard, dto *models.PublicDashboardDTO, dashUID string) error {
 	log := logf.FromContext(ctx).WithName("PublicSharing")
 
+	shareUID := cr.Annotations[annotationSyncedPublicSharing]
+
+	if cr.Spec.PublicSharing == nil && shareUID == "" {
+		log.V(1).Info("public dashboard share unchanged, skipping update")
+		return nil
+	}
+
 	gClient, err := grafanaclient.NewGeneratedGrafanaClient(ctx, r.Client, grafana)
 	if err != nil {
 		return err
 	}
 
-	// Early check if public sharing should be deleted or ignored entirely
 	if cr.Spec.PublicSharing == nil {
-		if cr.Annotations == nil || cr.Annotations[annotationSyncedPublicSharing] == "" {
-			log.V(1).Info("public dashboard share unchanged, skipping update")
-			return nil
-		}
-
-		shareUID := cr.Annotations[annotationSyncedPublicSharing]
 		log.Info("deleting public dashboard share from Grafana", "uid", shareUID)
 
 		_, err := gClient.Dashboards.DeletePublicDashboardWithParams(&dashboards.DeletePublicDashboardParams{ //nolint:errcheck

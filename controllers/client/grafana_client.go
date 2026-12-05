@@ -15,12 +15,10 @@ import (
 )
 
 func NewGeneratedGrafanaClient(ctx context.Context, cl client.Client, cr *v1beta1.Grafana) (*genapi.GrafanaHTTPAPI, error) {
-	tlsConfig, err := buildTLSConfiguration(ctx, cl, cr)
+	httpClient, err := NewHTTPClient(ctx, cl, cr)
 	if err != nil {
-		return nil, fmt.Errorf("building tls config: %w", err)
+		return nil, err
 	}
-
-	httpClient := NewHTTPClient(cr, tlsConfig)
 
 	gURL, err := ParseAdminURL(cr.Status.AdminURL)
 	if err != nil {
@@ -41,8 +39,8 @@ func NewGeneratedGrafanaClient(ctx context.Context, cl client.Client, cr *v1beta
 		APIKey: credentials.apikey,
 		// NumRetries contains the optional number of attempted retries
 		NumRetries: 0,
-		TLSConfig:  tlsConfig,
-		Client:     httpClient,
+		// TLS is configured on the transport of Client
+		Client: httpClient,
 	}
 	if credentials.adminUser != "" {
 		cfg.BasicAuth = url.UserPassword(credentials.adminUser, credentials.adminPassword)
@@ -70,12 +68,12 @@ func restConfigFor(ctx context.Context, cl client.Client, cr *v1beta1.Grafana) (
 		config.Timeout = 10 * time.Second
 	}
 
-	tlsConfig, err := buildRestTLSConfig(ctx, cl, cr)
+	tlsSettings, err := loadTLSSettings(ctx, cl, cr)
 	if err != nil {
 		return nil, err
 	}
 
-	config.TLSClientConfig = tlsConfig
+	config.TLSClientConfig = tlsSettings.restConfig()
 
 	gURL, err := url.Parse(cr.Status.AdminURL)
 	if err != nil {
