@@ -29,7 +29,9 @@ import (
 	"k8s.io/client-go/util/retry"
 
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -147,9 +149,9 @@ func (r *GenericReconciler[T, PT]) reconcile(ctx context.Context, req ctrl.Reque
 
 		setNoMatchingInstancesCondition(cr.Conditions(), cr.GetGeneration(), err)
 		meta.RemoveStatusCondition(cr.Conditions(), r.SynchronizedCondition)
-		log.Error(ErrNoMatchingInstances, LogMsgNoMatchingInstances)
+		log.Info(LogMsgNoMatchingInstances)
 
-		return ctrl.Result{}, fmt.Errorf("%s: %w", LogMsgNoMatchingInstances, ErrNoMatchingInstances)
+		return ctrl.Result{RequeueAfter: r.Cfg.requeueAfter(cr.CommonSpec().ResyncPeriod)}, nil
 	}
 
 	if n, ok := any(cr).(v1beta1.NoMatchingInstancesResource); ok {
@@ -211,7 +213,7 @@ func (r *GenericReconciler[T, PT]) finalize(ctx context.Context, cr PT) error {
 
 	uid := cr.GetUID()
 
-	instances, err := GetScopedMatchingInstances(ctx, r.Client, cr)
+	instances, err := getScopedMatchingInstancesForFinalize(ctx, r.Client, cr)
 	if err != nil {
 		log.Error(err, LogMsgGettingInstances)
 		return fmt.Errorf("%s: %w", LogMsgGettingInstances, err)
@@ -241,7 +243,8 @@ func (r *GenericReconciler[T, PT]) finalize(ctx context.Context, cr PT) error {
 // SetupWithManager sets up the controller with the Manager.
 func (r *GenericReconciler[T, PT]) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
-		For(PT(new(T))).
-		WithEventFilter(ignoreStatusUpdates()).
+		For(PT(new(T)), builder.WithPredicates(ignoreStatusUpdates())).
+		Watches(&v1beta1.Grafana{}, enqueueAllOf(mgr.GetClient(), PT(new(T))), builder.WithPredicates(grafanaBecameSelectable())).
+		WithOptions(controller.Options{RateLimiter: defaultRateLimiter()}).
 		Complete(r)
 }

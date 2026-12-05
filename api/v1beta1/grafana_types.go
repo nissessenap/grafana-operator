@@ -23,8 +23,10 @@ import (
 	"slices"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -332,75 +334,94 @@ func (in *Grafana) IsExternal() bool {
 
 // Adds a resource to the end of the Grafana status list matching 'kind'
 func (in *Grafana) AddNamespacedResource(ctx context.Context, cl client.Client, cr client.Object, r NamespacedResource) error {
-	list, kind, err := in.Status.StatusList(cr)
-	if err != nil {
-		return err
-	}
+	return in.patchStatusList(ctx, cl, cr, func(list NamespacedResourceList, path string) []jsonPatchOp {
+		// Allows overwriting resources with old UIDs/Names below
+		idx := list.IndexOf(cr.GetNamespace(), cr.GetName())
 
-	// Allows overwriting resources with old UIDs/Names below
-	idx := list.IndexOf(cr.GetNamespace(), cr.GetName())
+		switch {
+		case len(list) == 0:
+			// "add" replaces a list created in the meantime, so only create it when the Grafana is unchanged
+			return []jsonPatchOp{
+				jsonPatchTest("/metadata/resourceVersion", in.ResourceVersion),
+				{Op: "add", Path: path, Value: NamespacedResourceList{r}},
+			}
+		case idx == -1:
+			// Add resource to the end of the status list
+			return []jsonPatchOp{{Op: "add", Path: path + "/-", Value: r}}
+		case r == list[idx]:
+			// Do nothing if resource already exists with the same UID/Name.
+			return nil
+		default:
+			// Overwrite old entry, prevents old UIDs/Names to block status updates
+			entry := fmt.Sprintf("%s/%d", path, idx)
 
-	var jsonPatch []any
-
-	switch {
-	case len(*list) == 0:
-		// Create list if previously empty or append to the end
-		jsonPatch = []any{map[string]any{
-			"op":    "add",
-			"path":  fmt.Sprintf("/status/%s", kind), //nolint:goconst
-			"value": []string{string(r)},             //nolint:goconst
-		}}
-	case idx == -1:
-		// Add resource to the end of the status list
-		jsonPatch = []any{map[string]any{
-			"op":    "add",
-			"path":  fmt.Sprintf("/status/%s/-", kind),
-			"value": string(r),
-		}}
-	case r == (*list)[idx]:
-		// Do nothing if resource already exists with the same UID/Name.
-		return nil
-	default:
-		// Overwrite old entry, prevents old UIDs/Names to block status updates
-		jsonPatch = []any{map[string]any{
-			"op":    "replace",
-			"path":  fmt.Sprintf("/status/%s/%d", kind, idx),
-			"value": string(r),
-		}}
-	}
-
-	patch, err := json.Marshal(jsonPatch)
-	if err != nil {
-		return err
-	}
-
-	return cl.Status().Patch(ctx, in, client.RawPatch(types.JSONPatchType, patch))
+			return []jsonPatchOp{
+				jsonPatchTest(entry, list[idx]),
+				{Op: "replace", Path: entry, Value: r},
+			}
+		}
+	})
 }
 
-// Removes a resource at index from the Grafana status list matching 'kind'
+// Removes a resource from the Grafana status list matching 'kind'
 func (in *Grafana) RemoveNamespacedResource(ctx context.Context, cl client.Client, cr client.Object) error {
-	list, kind, err := in.Status.StatusList(cr)
-	if err != nil {
-		return err
-	}
+	return in.patchStatusList(ctx, cl, cr, func(list NamespacedResourceList, path string) []jsonPatchOp {
+		idx := list.IndexOf(cr.GetNamespace(), cr.GetName())
+		if idx == -1 {
+			return nil
+		}
 
-	idx := list.IndexOf(cr.GetNamespace(), cr.GetName())
-	if idx == -1 {
-		return nil
-	}
+		entry := fmt.Sprintf("%s/%d", path, idx)
 
-	// Create patch removing entry
-	jsonPatch := []any{map[string]any{
-		"op":   "remove",
-		"path": fmt.Sprintf("/status/%s/%d", kind, idx),
-	}}
+		return []jsonPatchOp{
+			jsonPatchTest(entry, list[idx]),
+			{Op: "remove", Path: entry},
+		}
+	})
+}
 
-	patch, err := json.Marshal(jsonPatch)
-	if err != nil {
-		return err
-	}
+type jsonPatchOp struct {
+	Op    string `json:"op"`
+	Path  string `json:"path"`
+	Value any    `json:"value,omitempty"`
+}
 
-	return cl.Status().Patch(ctx, in, client.RawPatch(types.JSONPatchType, patch))
+func jsonPatchTest(path string, value any) jsonPatchOp {
+	return jsonPatchOp{Op: "test", Path: path, Value: value}
+}
+
+// patchStatusList applies the JSON patch that build derives from the status list matching 'kind'.
+// The list is read from in, which may be outdated, so build must guard index based operations with a "test".
+// When the API server rejects the patch, in is refreshed and the patch is rebuilt.
+func (in *Grafana) patchStatusList(ctx context.Context, cl client.Client, cr client.Object, build func(list NamespacedResourceList, path string) []jsonPatchOp) error {
+	rejected := false
+
+	return retry.OnError(retry.DefaultBackoff, apierrors.IsInvalid, func() error {
+		if rejected {
+			if err := cl.Get(ctx, client.ObjectKeyFromObject(in), in); err != nil {
+				return err
+			}
+		}
+
+		list, kind, err := in.Status.StatusList(cr)
+		if err != nil {
+			return err
+		}
+
+		jsonPatch := build(*list, "/status/"+kind)
+		if jsonPatch == nil {
+			return nil
+		}
+
+		patch, err := json.Marshal(jsonPatch)
+		if err != nil {
+			return err
+		}
+
+		rejected = true
+
+		return cl.Status().Patch(ctx, in, client.RawPatch(types.JSONPatchType, patch))
+	})
 }
 
 func (in *Grafana) Conditions() *[]metav1.Condition {

@@ -26,6 +26,7 @@ import (
 	"github.com/grafana/grafana-operator/v5/api/v1beta1"
 	grafanaclient "github.com/grafana/grafana-operator/v5/controllers/client"
 	"github.com/grafana/grafana-operator/v5/controllers/content"
+	"github.com/grafana/grafana-operator/v5/controllers/metrics"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -34,6 +35,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -68,6 +70,8 @@ func (r *GrafanaLibraryPanelReconciler) Reconcile(ctx context.Context, req ctrl.
 	err := r.Get(ctx, req.NamespacedName, cr)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
+			metrics.DeleteContentSeries("GrafanaLibraryPanel", req.Namespace, req.Name)
+
 			return ctrl.Result{}, nil
 		}
 
@@ -116,9 +120,9 @@ func (r *GrafanaLibraryPanelReconciler) Reconcile(ctx context.Context, req ctrl.
 	if len(instances) == 0 {
 		setNoMatchingInstancesCondition(&cr.Status.Conditions, cr.Generation, err)
 		meta.RemoveStatusCondition(&cr.Status.Conditions, conditionLibraryPanelSynchronized)
-		log.Error(ErrNoMatchingInstances, LogMsgNoMatchingInstances)
+		log.Info(LogMsgNoMatchingInstances)
 
-		return ctrl.Result{}, fmt.Errorf("%s: %w", LogMsgNoMatchingInstances, ErrNoMatchingInstances)
+		return ctrl.Result{RequeueAfter: r.Cfg.requeueAfter(cr.Spec.ResyncPeriod)}, nil
 	}
 
 	removeNoMatchingInstance(&cr.Status.Conditions)
@@ -182,7 +186,7 @@ func (r *GrafanaLibraryPanelReconciler) Reconcile(ctx context.Context, req ctrl.
 	cr.Status.Hash = hash
 	cr.Status.UID = content.GetGrafanaUID(cr, contentUID)
 
-	if err := resolver.UpdateCache(contentModel); err != nil {
+	if err := resolver.UpdateCache(); err != nil {
 		log.Error(err, LogMsgUpdateCache)
 	}
 
@@ -230,7 +234,9 @@ func (r *GrafanaLibraryPanelReconciler) reconcileWithInstance(ctx context.Contex
 	}
 
 	// handle content caching
-	if content.HasChanged(cr, hash) {
+	folderChanged := folderUID != "" && folderUID != resp.Payload.Result.FolderUID
+
+	if content.HasChanged(cr, hash) || folderChanged {
 		_, err = gClient.LibraryElements.UpdateLibraryElement(uid, &models.PatchLibraryElementCommand{ //nolint:errcheck
 			FolderUID: folderUID,
 			Kind:      int64(libraryElementTypePanel),
@@ -253,7 +259,7 @@ func (r *GrafanaLibraryPanelReconciler) finalize(ctx context.Context, cr *v1beta
 
 	uid := content.GetGrafanaUID(cr, cr.Status.UID)
 
-	instances, err := GetScopedMatchingInstances(ctx, r.Client, cr)
+	instances, err := getScopedMatchingInstancesForFinalize(ctx, r.Client, cr)
 	if err != nil {
 		log.Error(err, LogMsgGettingInstances)
 		return fmt.Errorf("%s: %w", LogMsgGettingInstances, err)
@@ -327,6 +333,8 @@ func (r *GrafanaLibraryPanelReconciler) SetupWithManager(ctx context.Context, mg
 			&corev1.ConfigMap{},
 			handler.EnqueueRequestsFromMapFunc(r.requestsForChangeByField(configMapIndexKey)),
 		).
+		Watches(&v1beta1.Grafana{}, enqueueAllOf(mgr.GetClient(), &v1beta1.GrafanaLibraryPanel{}), builder.WithPredicates(grafanaBecameSelectable())).
+		WithOptions(controller.Options{RateLimiter: defaultRateLimiter()}).
 		Complete(r)
 }
 

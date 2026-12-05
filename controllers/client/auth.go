@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/grafana/grafana-operator/v5/api/v1beta1"
@@ -31,7 +32,10 @@ type JWTCache struct {
 	Expiration time.Time
 }
 
-var jwtCache *JWTCache
+var (
+	jwtCache   *JWTCache
+	jwtCacheMu sync.Mutex
+)
 
 // Revoke tokens early expecting them to be rotated hourly, see 'ExpirationSeconds' in KEP1205
 // Should mitigate mid-reconcile expiration
@@ -40,6 +44,9 @@ const tokenExpirationCompensation = -30 * time.Second
 // getBearerToken will read JWT token from given file and cache it until it expires.
 // accepts filepath arg for testing
 func getBearerToken(bearerTokenPath string) (string, error) {
+	jwtCacheMu.Lock()
+	defer jwtCacheMu.Unlock()
+
 	// Return cached token if not expired
 	if jwtCache != nil && jwtCache.Expiration.After(time.Now()) {
 		return jwtCache.Token, nil

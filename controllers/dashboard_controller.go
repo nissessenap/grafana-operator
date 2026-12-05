@@ -18,6 +18,7 @@ package controllers
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"reflect"
@@ -29,11 +30,13 @@ import (
 	genapi "github.com/grafana/grafana-openapi-client-go/client"
 	"github.com/grafana/grafana-openapi-client-go/client/dashboards"
 	"github.com/grafana/grafana-openapi-client-go/client/folders"
+	"github.com/grafana/grafana-openapi-client-go/client/library_elements"
 	"github.com/grafana/grafana-openapi-client-go/client/search"
 	"github.com/grafana/grafana-openapi-client-go/models"
 	"github.com/grafana/grafana-operator/v5/api/v1beta1"
 	grafanaclient "github.com/grafana/grafana-operator/v5/controllers/client"
 	"github.com/grafana/grafana-operator/v5/controllers/content"
+	"github.com/grafana/grafana-operator/v5/controllers/metrics"
 	"github.com/itchyny/gojq"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -42,6 +45,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -80,6 +84,8 @@ func (r *GrafanaDashboardReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	err := r.Get(ctx, req.NamespacedName, cr)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
+			metrics.DeleteContentSeries("GrafanaDashboard", req.Namespace, req.Name)
+
 			return ctrl.Result{}, nil
 		}
 
@@ -128,9 +134,9 @@ func (r *GrafanaDashboardReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		cr.Status.NoMatchingInstances = true
 		setNoMatchingInstancesCondition(&cr.Status.Conditions, cr.Generation, err)
 		meta.RemoveStatusCondition(&cr.Status.Conditions, conditionDashboardSynchronized)
-		log.Error(ErrNoMatchingInstances, LogMsgNoMatchingInstances)
+		log.Info(LogMsgNoMatchingInstances)
 
-		return ctrl.Result{}, fmt.Errorf("%s: %w", LogMsgNoMatchingInstances, ErrNoMatchingInstances)
+		return ctrl.Result{RequeueAfter: r.Cfg.requeueAfter(cr.Spec.ResyncPeriod)}, nil
 	}
 
 	cr.Status.NoMatchingInstances = false
@@ -300,7 +306,7 @@ func (r *GrafanaDashboardReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		cr.Status.PublicSharingPath = fmt.Sprintf("/public-dashboards/%s", dto.AccessToken)
 	}
 
-	if err := resolver.UpdateCache(dashboardModel); err != nil {
+	if err := resolver.UpdateCache(); err != nil {
 		log.Error(err, LogMsgUpdateCache)
 	}
 
@@ -313,7 +319,7 @@ func (r *GrafanaDashboardReconciler) finalize(ctx context.Context, cr *v1beta1.G
 
 	uid := content.GetGrafanaUID(cr, cr.Status.UID)
 
-	instances, err := GetScopedMatchingInstances(ctx, r.Client, cr)
+	instances, err := getScopedMatchingInstancesForFinalize(ctx, r.Client, cr)
 	if err != nil {
 		log.Error(err, LogMsgGettingInstances)
 		return fmt.Errorf("%s: %w", LogMsgGettingInstances, err)
@@ -360,7 +366,7 @@ func (r *GrafanaDashboardReconciler) finalize(ctx context.Context, cr *v1beta1.G
 				switch resp.StatusCode {
 				case http.StatusOK:
 					log.Info("unused folder successfully removed")
-				case 432:
+				case http.StatusLocked:
 					log.Info("folder still in use by other dashboards, libraryPanels, or alertrules")
 				}
 			}
@@ -424,22 +430,10 @@ func (r *GrafanaDashboardReconciler) reconcileWithInstance(ctx context.Context, 
 	}
 
 	title := fmt.Sprintf("%s", dashboardModel["title"])
-	remoteUID := uid
 
-	if cr.Spec.CustomUID == "" {
-		log.V(1).Info(".spec.uid empty, verifying uid has not changed using search")
-
-		remoteUID, err = r.Exists(gClient, uid, title, folderUID)
-		if err != nil {
-			return err
-		}
-	}
-
-	dashWithMeta, err := gClient.Dashboards.GetDashboardByUID(remoteUID)
+	remoteUID, dashWithMeta, err := r.getRemoteDashboard(gClient, uid, title, folderUID, cr.Spec.CustomUID == "")
 	if err != nil {
-		if IsNotErrorType[*dashboards.GetDashboardByUIDNotFound](err) {
-			return err
-		}
+		return err
 	}
 
 	exists := dashWithMeta != nil
@@ -502,19 +496,19 @@ func preventProhibitedPatch(log logr.Logger, dashboardModel map[string]any, fiel
 func (r *GrafanaDashboardReconciler) reconcilePublicSharing(ctx context.Context, grafana *v1beta1.Grafana, cr *v1beta1.GrafanaDashboard, dto *models.PublicDashboardDTO, dashUID string) error {
 	log := logf.FromContext(ctx).WithName("PublicSharing")
 
+	shareUID := cr.Annotations[annotationSyncedPublicSharing]
+
+	if cr.Spec.PublicSharing == nil && shareUID == "" {
+		log.V(1).Info("public dashboard share unchanged, skipping update")
+		return nil
+	}
+
 	gClient, err := grafanaclient.NewGeneratedGrafanaClient(ctx, r.Client, grafana)
 	if err != nil {
 		return err
 	}
 
-	// Early check if public sharing should be deleted or ignored entirely
 	if cr.Spec.PublicSharing == nil {
-		if cr.Annotations == nil || cr.Annotations[annotationSyncedPublicSharing] == "" {
-			log.V(1).Info("public dashboard share unchanged, skipping update")
-			return nil
-		}
-
-		shareUID := cr.Annotations[annotationSyncedPublicSharing]
 		log.Info("deleting public dashboard share from Grafana", "uid", shareUID)
 
 		_, err := gClient.Dashboards.DeletePublicDashboardWithParams(&dashboards.DeletePublicDashboardParams{ //nolint:errcheck
@@ -637,6 +631,31 @@ func (r *GrafanaDashboardReconciler) getPublicSharingDTO(cr *v1beta1.GrafanaDash
 	}, nil
 }
 
+// getRemoteDashboard fetches the dashboard by uid.
+// When it is not found and searchByTitle is set, it searches for a dashboard with the same title in the same folder instead.
+// The returned dashboard is nil when nothing was found.
+func (r *GrafanaDashboardReconciler) getRemoteDashboard(gClient *genapi.GrafanaHTTPAPI, uid, title, folderUID string, searchByTitle bool) (string, *dashboards.GetDashboardByUIDOK, error) {
+	dash, err := gClient.Dashboards.GetDashboardByUID(uid)
+	if err == nil {
+		return uid, dash, nil
+	}
+
+	if IsNotErrorType[*dashboards.GetDashboardByUIDNotFound](err) {
+		return "", nil, err
+	}
+
+	if !searchByTitle {
+		return "", nil, nil
+	}
+
+	remoteUID, err := r.Exists(gClient, uid, title, folderUID)
+	if err != nil || remoteUID == "" {
+		return "", nil, err
+	}
+
+	return r.getRemoteDashboard(gClient, remoteUID, title, folderUID, false)
+}
+
 func (r *GrafanaDashboardReconciler) Exists(gClient *genapi.GrafanaHTTPAPI, uid, title, folderUID string) (string, error) {
 	tvar := "dash-db"
 
@@ -696,12 +715,28 @@ func (r *GrafanaDashboardReconciler) matchesStateInGrafana(exists bool, model ma
 		localValue := model[key]
 
 		remoteValue := remoteModel[key]
-		if !reflect.DeepEqual(localValue, remoteValue) {
+		if !reflect.DeepEqual(localValue, remoteValue) && !equalAsJSON(localValue, remoteValue) {
 			return false, nil
 		}
 	}
 
 	return true, nil
+}
+
+// equalAsJSON reports whether local serializes to the same JSON value as the decoded remote.
+// Patches yield Go number types (int, *big.Int) that never DeepEqual the float64 of a decoded response.
+func equalAsJSON(local, remote any) bool {
+	encoded, err := json.Marshal(local)
+	if err != nil {
+		return false
+	}
+
+	var decoded any
+	if err := json.Unmarshal(encoded, &decoded); err != nil {
+		return false
+	}
+
+	return reflect.DeepEqual(decoded, remote)
 }
 
 // publicSharingMatchesStateInGrafana checks whether a public dashboard share exists in Grafana and its contents matches the model defined in the custom resources
@@ -813,15 +848,37 @@ func (r *GrafanaDashboardReconciler) DeleteFolderIfEmpty(gClient *genapi.Grafana
 		}, err
 	}
 
+	inUse := http.Response{
+		Status:     "resource is still in use",
+		StatusCode: http.StatusLocked,
+	}
+
 	if len(results.GetPayload()) > 0 {
+		return inUse, nil
+	}
+
+	// Grafana removes library panels not connected to a dashboard together with their folder
+	libraryParams := library_elements.NewGetLibraryElementsParams().WithFolderFilterUIDs(&folderUID).WithPerPage(new(int64(1)))
+
+	libraryElements, err := gClient.LibraryElements.GetLibraryElements(libraryParams)
+	if err != nil {
 		return http.Response{
-			Status:     "resource is still in use",
-			StatusCode: http.StatusLocked,
+			Status:     "internal grafana client error getting library elements",
+			StatusCode: http.StatusInternalServerError,
 		}, err
+	}
+
+	if payload := libraryElements.GetPayload(); payload != nil && payload.Result != nil && payload.Result.TotalCount > 0 {
+		return inUse, nil
 	}
 
 	deleteParams := folders.NewDeleteFolderParams().WithFolderUID(folderUID)
 	if _, err = gClient.Folders.DeleteFolder(deleteParams); err != nil { //nolint:errcheck
+		// Grafana rejects deleting a folder containing alert rules with 400
+		if IsErrorType[*folders.DeleteFolderBadRequest](err) {
+			return inUse, nil
+		}
+
 		if IsNotErrorType[*folders.DeleteFolderNotFound](err) {
 			return http.Response{
 				Status:     "internal grafana client error deleting grafana folder",
@@ -856,6 +913,8 @@ func (r *GrafanaDashboardReconciler) SetupWithManager(ctx context.Context, mgr c
 			&corev1.ConfigMap{},
 			handler.EnqueueRequestsFromMapFunc(r.requestsForChangeByField(configMapIndexKey)),
 		).
+		Watches(&v1beta1.Grafana{}, enqueueAllOf(mgr.GetClient(), &v1beta1.GrafanaDashboard{}), builder.WithPredicates(grafanaBecameSelectable())).
+		WithOptions(controller.Options{RateLimiter: defaultRateLimiter()}).
 		Complete(r)
 }
 

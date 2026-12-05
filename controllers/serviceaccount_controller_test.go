@@ -67,7 +67,6 @@ var _ = Describe("ServiceAccount Reconciler: Provoke Conditions", func() {
 				Type:   conditionNoMatchingInstance,
 				Reason: conditionReasonEmptyAPIReply,
 			},
-			wantErr: ErrNoMatchingInstances.Error(),
 		},
 		{
 			name: "Failed to create client",
@@ -124,6 +123,36 @@ var _ = Describe("ServiceAccount Reconciler: Provoke Conditions", func() {
 			reconcileAndValidateCondition(r, cr, tt.want, tt.wantErr)
 		})
 	}
+
+	It("Instance exists but is not ready", func() {
+		t := GinkgoT()
+
+		unready := &v1beta1.Grafana{
+			Namespace: "default",
+			Name:      "serviceaccount-unready",
+			Spec:      *externalGrafanaCr.Spec.DeepCopy(),
+		}
+		require.NoError(t, cl.Create(testCtx, unready))
+
+		cr := &v1beta1.GrafanaServiceAccount{
+			Namespace: "default",
+			Name:      "instance-not-ready",
+			Spec: v1beta1.GrafanaServiceAccountSpec{
+				Name:         "instance-not-ready",
+				InstanceName: unready.Name,
+				Role:         "Viewer",
+				ResyncPeriod: &metav1.Duration{Duration: 60 * time.Second},
+			},
+		}
+
+		r := &GrafanaServiceAccountReconciler{Client: cl, Scheme: cl.Scheme()}
+
+		// Asserts no error and a RequeueAfter for conditionNoMatchingInstance
+		reconcileAndValidateCondition(r, cr, metav1.Condition{
+			Type:   conditionNoMatchingInstance,
+			Reason: "ErrFetchingInstances",
+		}, "")
+	})
 })
 
 var _ = Describe("ServiceAccount: Tampering with CR or Created ServiceAccount in Grafana", func() {

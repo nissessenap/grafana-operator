@@ -2,7 +2,6 @@ package cache
 
 import (
 	"bytes"
-	"encoding/json"
 	"fmt"
 	"time"
 
@@ -44,28 +43,22 @@ func getContentCache(in *v1beta1.GrafanaContentStatus, url string, cacheDuration
 	return cache
 }
 
-func SetContentCache(cr v1beta1.GrafanaContentResource, data map[string]any) error {
+func SetContentCache(cr v1beta1.GrafanaContentResource, data []byte) error {
 	spec := cr.GrafanaContentSpec()
 	status := cr.GrafanaContentStatus()
 
 	return setContentCache(status, spec.URL, data, spec.ContentCacheDuration.Duration)
 }
 
-func setContentCache(in *v1beta1.GrafanaContentStatus, url string, data map[string]any, cacheDuration time.Duration) error {
-	// NOTE: json.Marshal sorts map keys, so we should always get the same result
-	encoded, err := json.Marshal(data)
-	if err != nil {
-		return fmt.Errorf("marshaling content: %w", err)
-	}
-
-	gz, err := Gzip(encoded)
+func setContentCache(in *v1beta1.GrafanaContentStatus, url string, data []byte, cacheDuration time.Duration) error {
+	gz, err := Gzip(data)
 	if err != nil {
 		return fmt.Errorf("compressing content: %w", err)
 	}
 
 	notExpired := cacheDuration <= 0 || in.ContentTimestamp.Add(cacheDuration).After(time.Now())
 
-	// NOTE: as encoded and compressed result should always be same, we can rely on bytes.Equal
+	// NOTE: as compressed result should always be same, we can rely on bytes.Equal
 	if notExpired && bytes.Equal(in.ContentCache, gz) && in.ContentURL == url {
 		return nil
 	}

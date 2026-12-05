@@ -55,19 +55,10 @@ type GettableSilence struct {
 	} `json:"status"`
 }
 
-func silenceHTTPClient(ctx context.Context, cl client.Client, cr *v1beta1.Grafana) (*http.Client, error) {
-	tlsConfig, err := buildTLSConfiguration(ctx, cl, cr)
-	if err != nil {
-		return nil, fmt.Errorf("building tls config: %w", err)
-	}
-
-	return NewHTTPClient(cr, tlsConfig), nil
-}
-
 // CreateOrUpdateSilence posts a silence to Grafana and returns the silence ID assigned by
 // the server. If payload.ID is set, the matching silence is updated in place.
 func CreateOrUpdateSilence(ctx context.Context, cl client.Client, cr *v1beta1.Grafana, payload PostableSilence) (string, error) {
-	httpClient, err := silenceHTTPClient(ctx, cl, cr)
+	httpClient, err := NewHTTPClient(ctx, cl, cr)
 	if err != nil {
 		return "", err
 	}
@@ -120,7 +111,7 @@ func CreateOrUpdateSilence(ctx context.Context, cl client.Client, cr *v1beta1.Gr
 
 // GetSilence fetches a silence by ID. It returns (nil, nil) when the silence does not exist.
 func GetSilence(ctx context.Context, cl client.Client, cr *v1beta1.Grafana, id string) (*GettableSilence, error) {
-	httpClient, err := silenceHTTPClient(ctx, cl, cr)
+	httpClient, err := NewHTTPClient(ctx, cl, cr)
 	if err != nil {
 		return nil, err
 	}
@@ -164,7 +155,7 @@ func GetSilence(ctx context.Context, cl client.Client, cr *v1beta1.Grafana, id s
 
 // DeleteSilence expires a silence by ID. A missing silence is treated as already deleted.
 func DeleteSilence(ctx context.Context, cl client.Client, cr *v1beta1.Grafana, id string) error {
-	httpClient, err := silenceHTTPClient(ctx, cl, cr)
+	httpClient, err := NewHTTPClient(ctx, cl, cr)
 	if err != nil {
 		return err
 	}

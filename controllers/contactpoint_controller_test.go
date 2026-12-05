@@ -48,7 +48,6 @@ var _ = Describe("ContactPoint Reconciler: Provoke Conditions", func() {
 				Type:   conditionNoMatchingInstance,
 				Reason: conditionReasonEmptyAPIReply,
 			},
-			wantErr: ErrNoMatchingInstances.Error(),
 		},
 		{
 			name: "Failed to apply to instance",
@@ -248,7 +247,7 @@ var _ = Describe("ContactPoint valuesFrom configurations", Ordered, func() {
 				Type:   conditionInvalidSpec,
 				Reason: conditionReasonInvalidSettings,
 			},
-			wantErr: "building contactpoint settings",
+			wantErr: "getting referenced value",
 		},
 		{
 			name: "Referenced secret exist",

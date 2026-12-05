@@ -380,6 +380,24 @@ func TestAssembleNotificationPolicyRoutes(t *testing.T) {
 	}
 }
 
+func TestStatusDiscoveredRoutes(t *testing.T) {
+	t.Run("nil when there are no routes", func(t *testing.T) {
+		assert.Nil(t, statusDiscoveredRoutes(nil))
+		assert.Nil(t, statusDiscoveredRoutes([]*v1beta1.GrafanaNotificationPolicyRoute{}))
+	})
+
+	t.Run("sorted namespace/name", func(t *testing.T) {
+		routes := []*v1beta1.GrafanaNotificationPolicyRoute{
+			{Namespace: "b", Name: "route"},
+			{Namespace: "a", Name: "route"},
+		}
+
+		got := statusDiscoveredRoutes(routes)
+		require.NotNil(t, got)
+		assert.Equal(t, []string{"a/route", "b/route"}, *got)
+	})
+}
+
 func TestAssembleNotificationPolicyRoutesOrder(t *testing.T) {
 	tests := []struct {
 		name                      string
@@ -509,7 +527,6 @@ var _ = Describe("NotificationPolicy Reconciler: Provoke Conditions", func() {
 				Type:   conditionNoMatchingInstance,
 				Reason: conditionReasonEmptyAPIReply,
 			},
-			wantErr: ErrNoMatchingInstances.Error(),
 		},
 		{
 			name: "Failed to apply to instance",

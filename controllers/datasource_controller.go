@@ -36,6 +36,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -116,9 +117,9 @@ func (r *GrafanaDatasourceReconciler) Reconcile(ctx context.Context, req ctrl.Re
 		cr.Status.NoMatchingInstances = true
 		setNoMatchingInstancesCondition(&cr.Status.Conditions, cr.Generation, err)
 		meta.RemoveStatusCondition(&cr.Status.Conditions, conditionDatasourceSynchronized)
-		log.Error(ErrNoMatchingInstances, LogMsgNoMatchingInstances)
+		log.Info(LogMsgNoMatchingInstances)
 
-		return ctrl.Result{}, fmt.Errorf("%s: %w", LogMsgNoMatchingInstances, ErrNoMatchingInstances)
+		return ctrl.Result{RequeueAfter: r.Cfg.requeueAfter(cr.Spec.ResyncPeriod)}, nil
 	}
 
 	cr.Status.NoMatchingInstances = false
@@ -204,7 +205,7 @@ func (r *GrafanaDatasourceReconciler) deleteOldDatasource(ctx context.Context, c
 	log := logf.FromContext(ctx)
 	log.Info("Finalizing GrafanaDatasource")
 
-	instances, err := GetScopedMatchingInstances(ctx, r.Client, cr)
+	instances, err := getScopedMatchingInstancesForFinalize(ctx, r.Client, cr)
 	if err != nil {
 		log.Error(err, LogMsgGettingInstances)
 		return fmt.Errorf("%s: %w", LogMsgGettingInstances, err)
@@ -236,7 +237,7 @@ func (r *GrafanaDatasourceReconciler) finalize(ctx context.Context, cr *v1beta1.
 	log := logf.FromContext(ctx)
 	log.Info("Finalizing GrafanaDatasource")
 
-	instances, err := GetScopedMatchingInstances(ctx, r.Client, cr)
+	instances, err := getScopedMatchingInstancesForFinalize(ctx, r.Client, cr)
 	if err != nil {
 		return fmt.Errorf("%s: %w", LogMsgGettingInstances, err)
 	}
@@ -327,14 +328,25 @@ func (r *GrafanaDatasourceReconciler) onDatasourceCreated(ctx context.Context, g
 	return grafana.AddNamespacedResource(ctx, r.Client, cr, cr.NamespacedResource())
 }
 
+// Exists reports whether the datasource is present in Grafana and returns its remote UID.
+// It matches on UID first and only lists all datasources to match on name when the UID is unknown to Grafana.
 func (r *GrafanaDatasourceReconciler) Exists(gClient *genapi.GrafanaHTTPAPI, uid, name string) (bool, string, error) {
+	_, err := gClient.Datasources.GetDataSourceByUID(uid) //nolint:errcheck
+	if err == nil {
+		return true, uid, nil
+	}
+
+	if IsNotErrorType[*datasources.GetDataSourceByUIDNotFound](err) {
+		return false, "", fmt.Errorf("fetching data source by uid %s: %w", uid, err)
+	}
+
 	items, err := gClient.Datasources.GetDataSources()
 	if err != nil {
 		return false, "", fmt.Errorf("fetching data sources: %w", err)
 	}
 
 	for _, datasource := range items.Payload {
-		if datasource.UID == uid || datasource.Name == name {
+		if datasource.Name == name {
 			return true, datasource.UID, nil
 		}
 	}
@@ -373,6 +385,8 @@ func (r *GrafanaDatasourceReconciler) SetupWithManager(ctx context.Context, mgr 
 			&corev1.ConfigMap{},
 			handler.EnqueueRequestsFromMapFunc(r.requestsForChangeByField(configMapIndexKey)),
 		).
+		Watches(&v1beta1.Grafana{}, enqueueAllOf(mgr.GetClient(), &v1beta1.GrafanaDatasource{}), builder.WithPredicates(grafanaBecameSelectable())).
+		WithOptions(controller.Options{RateLimiter: defaultRateLimiter()}).
 		Complete(r)
 }
 
@@ -495,9 +509,12 @@ func (r *GrafanaDatasourceReconciler) buildDatasourceModel(ctx context.Context, 
 		return nil, "", fmt.Errorf("deserializing expanded datasource model from json: %w", err)
 	}
 
-	// TODO Remove hashing along with the Status.Hash field
-	hash := sha256.New()
-	hash.Write(newBytes)
+	// ajson does not preserve key order, so newBytes differs between calls for the same spec
+	canonical, err := json.Marshal(&res)
+	if err != nil {
+		return nil, "", fmt.Errorf("encoding datasource model as json: %w", err)
+	}
 
-	return &res, fmt.Sprintf("%x", hash.Sum(nil)), nil
+	// TODO Remove hashing along with the Status.Hash field
+	return &res, fmt.Sprintf("%x", sha256.Sum256(canonical)), nil
 }

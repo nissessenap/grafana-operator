@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -19,11 +20,13 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -40,6 +43,7 @@ const (
 	initialSyncDelay    = 10 * time.Second
 	RequeueDelay        = 10 * time.Second
 	DefaultReSyncPeriod = 10 * time.Minute
+	resyncJitterFactor  = 0.1
 
 	// condition types
 	conditionNoMatchingInstance             = "NoMatchingInstance"
@@ -50,11 +54,12 @@ const (
 	conditionSuspended                      = "Suspended"
 
 	// condition reasons
-	conditionReasonApplySuccessful = "ApplySuccessful"
-	conditionReasonApplyFailed     = "ApplyFailed"
-	conditionReasonApplySuspended  = "ApplySuspended"
-	conditionReasonEmptyAPIReply   = "EmptyAPIReply"
-	conditionReasonInvalidPatch    = "InvalidPatch"
+	conditionReasonApplySuccessful   = "ApplySuccessful"
+	conditionReasonApplyFailed       = "ApplyFailed"
+	conditionReasonApplySuspended    = "ApplySuspended"
+	conditionReasonEmptyAPIReply     = "EmptyAPIReply"
+	conditionReasonInstancesNotReady = "InstancesNotReady"
+	conditionReasonInvalidPatch      = "InvalidPatch"
 
 	// Finalizer
 	grafanaFinalizer = "operator.grafana.com/finalizer"
@@ -74,7 +79,11 @@ const (
 	FmtStrApplyErrors = "%v"
 )
 
-var ErrNoMatchingInstances = errors.New("no matching instances")
+var (
+	ErrNoMatchingInstances = errors.New("no matching instances")
+	ErrInstancesNotReady   = errors.New("matching Grafana instances not ready")
+	errFolderUIDMismatch   = errors.New("folder uid mismatch")
+)
 
 type GrafanaCommonReconciler interface {
 	Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error
@@ -85,7 +94,13 @@ type Config struct {
 	ResyncPeriod time.Duration
 }
 
+// requeueAfter returns the resync period with up to 10% added, so resources
+// reconciled together do not stay in lockstep on every following resync.
 func (c *Config) requeueAfter(d *metav1.Duration) time.Duration {
+	return wait.Jitter(c.resyncPeriod(d), resyncJitterFactor)
+}
+
+func (c *Config) resyncPeriod(d *metav1.Duration) time.Duration {
 	// duration on CRs take precedence over global config.
 	if d != nil {
 		return d.Duration
@@ -104,16 +119,152 @@ func defaultRateLimiter() workqueue.TypedRateLimiter[reconcile.Request] {
 	return workqueue.NewTypedItemExponentialFailureRateLimiter[reconcile.Request](RequeueDelay, 120*time.Second)
 }
 
-// Only matching instances in the scope of the resource are returned
+func isGrafanaReady(instance *v1beta1.Grafana) bool {
+	return instance.Status.Stage == v1beta1.OperatorStageComplete && instance.Status.StageStatus == v1beta1.OperatorStageResultSuccess
+}
+
+// grafanaBecameSelectable passes Grafana events after which resources can match a different set of instances:
+// a ready instance appears, an instance becomes ready, or the labels of a ready instance change.
+// Other status updates must not pass. Every resource reconcile patches the resource lists in the Grafana status,
+// so passing those would re-enqueue all resources in a loop.
+func grafanaBecameSelectable() predicate.Predicate {
+	return predicate.Funcs{
+		CreateFunc: func(e event.CreateEvent) bool {
+			instance, ok := e.Object.(*v1beta1.Grafana)
+			return ok && isGrafanaReady(instance)
+		},
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			oldInstance, ok := e.ObjectOld.(*v1beta1.Grafana)
+			if !ok {
+				return false
+			}
+
+			newInstance, ok := e.ObjectNew.(*v1beta1.Grafana)
+			if !ok || !isGrafanaReady(newInstance) {
+				return false
+			}
+
+			return !isGrafanaReady(oldInstance) || !maps.Equal(oldInstance.Labels, newInstance.Labels)
+		},
+		DeleteFunc:  func(event.DeleteEvent) bool { return false },
+		GenericFunc: func(event.GenericEvent) bool { return false },
+	}
+}
+
+// enqueueAllOf maps any event to a request for every cached resource of the same kind as obj.
+// Matching resources against Grafana instances is left to the reconciler.
+func enqueueAllOf(cl client.Client, obj client.Object) handler.EventHandler {
+	return handler.EnqueueRequestsFromMapFunc(requestsForAllOf(cl, obj))
+}
+
+func requestsForAllOf(cl client.Client, obj client.Object) handler.MapFunc {
+	return func(ctx context.Context, _ client.Object) []reconcile.Request {
+		log := logf.FromContext(ctx)
+
+		// The typed list reads from the informer the controller already has for obj
+		list, err := newListFor(cl, obj)
+		if err != nil {
+			log.Error(err, "failed to build list for watch mapping")
+			return nil
+		}
+
+		if err := cl.List(ctx, list); err != nil {
+			log.Error(err, "failed to list resources for watch mapping")
+			return nil
+		}
+
+		requests := make([]reconcile.Request, 0, meta.LenList(list))
+
+		err = meta.EachListItem(list, func(item runtime.Object) error {
+			o, ok := item.(client.Object)
+			if !ok {
+				return fmt.Errorf("unexpected list item of type %T", item)
+			}
+
+			requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(o)})
+
+			return nil
+		})
+		if err != nil {
+			log.Error(err, "failed to map resources to requests")
+			return nil
+		}
+
+		return requests
+	}
+}
+
+func newListFor(cl client.Client, obj client.Object) (client.ObjectList, error) {
+	gvk, err := cl.GroupVersionKindFor(obj)
+	if err != nil {
+		return nil, err
+	}
+
+	listGVK := gvk.GroupVersion().WithKind(gvk.Kind + "List")
+
+	o, err := cl.Scheme().New(listGVK)
+	if err != nil {
+		return nil, err
+	}
+
+	list, ok := o.(client.ObjectList)
+	if !ok {
+		return nil, fmt.Errorf("%s is not a list", listGVK)
+	}
+
+	return list, nil
+}
+
+// Only matching and ready instances in the scope of the resource are returned
 // Resources with allowCrossNamespaceImport expands the scope to the entire cluster
+// Fails with ErrInstancesNotReady when instances match, but none of them are ready
 // Intended to be used in reconciler functions
 func GetScopedMatchingInstances(ctx context.Context, cl client.Client, cr v1beta1.CommonResource) ([]v1beta1.Grafana, error) {
 	log := logf.FromContext(ctx)
+
+	ready, unready, err := listScopedMatchingInstances(ctx, cl, cr)
+	if err != nil {
+		return []v1beta1.Grafana{}, err
+	}
+
+	if len(unready) > 0 {
+		log.Info("Grafana instances not ready, excluded from matching", "instances", unready)
+	}
+
+	if len(ready) == 0 {
+		if len(unready) > 0 {
+			return []v1beta1.Grafana{}, fmt.Errorf("%w: %v", ErrInstancesNotReady, unready)
+		}
+
+		log.Info("None of the available Grafana instances matched the selector, skipping reconciliation", "AllowCrossNamespaceImport", cr.AllowCrossNamespace())
+	}
+
+	return ready, nil
+}
+
+// Same scope as GetScopedMatchingInstances
+// Fails with ErrInstancesNotReady when any matching instance is not ready, as it cannot be cleaned up yet
+// Intended to be used in finalizers
+func getScopedMatchingInstancesForFinalize(ctx context.Context, cl client.Client, cr v1beta1.CommonResource) ([]v1beta1.Grafana, error) {
+	ready, unready, err := listScopedMatchingInstances(ctx, cl, cr)
+	if err != nil {
+		return []v1beta1.Grafana{}, err
+	}
+
+	if len(unready) > 0 {
+		return []v1beta1.Grafana{}, fmt.Errorf("%w: %v", ErrInstancesNotReady, unready)
+	}
+
+	return ready, nil
+}
+
+// Splits matching instances in the scope of the resource into ready instances and the namespaced names of unready ones
+func listScopedMatchingInstances(ctx context.Context, cl client.Client, cr v1beta1.CommonResource) (ready []v1beta1.Grafana, unready []string, err error) {
 	instanceSelector := cr.MatchLabels()
 
 	// Should never happen, sanity check
 	if instanceSelector == nil {
-		return []v1beta1.Grafana{}, nil
+		return nil, nil, nil
 	}
 
 	opts := []client.ListOption{
@@ -128,18 +279,12 @@ func GetScopedMatchingInstances(ctx context.Context, cl client.Client, cr v1beta
 
 	var list v1beta1.GrafanaList
 
-	err := cl.List(ctx, &list, opts...)
+	err = cl.List(ctx, &list, opts...)
 	if err != nil {
-		return []v1beta1.Grafana{}, err
+		return nil, nil, err
 	}
 
-	if len(list.Items) == 0 {
-		return []v1beta1.Grafana{}, nil
-	}
-
-	selectedList := make([]v1beta1.Grafana, 0, len(list.Items))
-
-	var unreadyInstances []string
+	ready = make([]v1beta1.Grafana, 0, len(list.Items))
 
 	for _, instance := range list.Items {
 		// Matches all instances when MatchExpressions is undefined
@@ -150,23 +295,15 @@ func GetScopedMatchingInstances(ctx context.Context, cl client.Client, cr v1beta
 
 		// admin url is required to interact with Grafana
 		// the instance or route might not yet be ready
-		if instance.Status.Stage != v1beta1.OperatorStageComplete || instance.Status.StageStatus != v1beta1.OperatorStageResultSuccess {
-			unreadyInstances = append(unreadyInstances, instance.Name)
+		if !isGrafanaReady(&instance) {
+			unready = append(unready, client.ObjectKeyFromObject(&instance).String())
 			continue
 		}
 
-		selectedList = append(selectedList, instance)
+		ready = append(ready, instance)
 	}
 
-	if len(unreadyInstances) > 0 {
-		log.Info("Grafana instances not ready, excluded from matching", "instances", unreadyInstances)
-	}
-
-	if len(selectedList) == 0 {
-		log.Info("None of the available Grafana instances matched the selector, skipping reconciliation", "AllowCrossNamespaceImport", cr.AllowCrossNamespace())
-	}
-
-	return selectedList, nil
+	return ready, unready, nil
 }
 
 // getFolderUID returns the folderUID from an existing GrafanaFolder CR within the same namespace
@@ -198,7 +335,7 @@ func getFolderUID(ctx context.Context, cl client.Client, ref v1beta1.FolderRefer
 
 	if mismatch := meta.FindStatusCondition(folder.Status.Conditions, conditionFolderUIDMismatch); mismatch != nil && mismatch.Status == metav1.ConditionTrue {
 		setNoMatchingFolder(ref.Conditions(), ref.GetGeneration(), mismatch.Reason, "Unable to synchronize resource, the uid of the folder was inferred. See the GrafanaFolder resource for more details")
-		return "", errors.New(mismatch.Message)
+		return "", fmt.Errorf("%w: %s", errFolderUIDMismatch, mismatch.Message)
 	}
 
 	removeNoMatchingFolder(ref.Conditions())
@@ -303,10 +440,15 @@ func ReconcilePlugins(ctx context.Context, cl client.Client, scheme *runtime.Sch
 // Correctly determine cause of no matching instance from error
 func setNoMatchingInstancesCondition(conditions *[]metav1.Condition, generation int64, err error) {
 	var reason, message string
-	if err != nil {
+
+	switch {
+	case errors.Is(err, ErrInstancesNotReady):
+		reason = conditionReasonInstancesNotReady
+		message = err.Error()
+	case err != nil:
 		reason = "ErrFetchingInstances"
 		message = fmt.Sprintf("error occurred during fetching of instances: %s", err.Error())
-	} else {
+	default:
 		reason = conditionReasonEmptyAPIReply
 		message = "None of the available Grafana instances matched the selector, skipping reconciliation"
 	}
@@ -634,14 +776,19 @@ func UpdateStatus(ctx context.Context, cl client.Client, cr statusResource) {
 		log.Error(err, "updating status")
 	}
 
-	if meta.IsStatusConditionTrue(cr.CommonStatus().Conditions, conditionNoMatchingInstance) {
-		if err := removeFinalizer(ctx, cl, cr); err != nil {
-			log.Error(err, LogMsgRemoveFinalizer)
-		}
-	} else {
+	noMatch := meta.FindStatusCondition(cr.CommonStatus().Conditions, conditionNoMatchingInstance)
+
+	switch {
+	case noMatch == nil || noMatch.Status != metav1.ConditionTrue:
 		if err := addFinalizer(ctx, cl, cr); err != nil {
 			log.Error(err, "failed to set finalizer")
 		}
+	case noMatch.Reason == conditionReasonEmptyAPIReply:
+		if err := removeFinalizer(ctx, cl, cr); err != nil {
+			log.Error(err, LogMsgRemoveFinalizer)
+		}
+	default:
+		// Instances that could not be listed or are not ready might still hold the resource, the finalizer is left as is
 	}
 }
 

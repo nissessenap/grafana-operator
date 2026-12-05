@@ -19,6 +19,7 @@ package controllers
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"reflect"
 
@@ -32,7 +33,9 @@ import (
 	"github.com/grafana/grafana-openapi-client-go/client/provisioning"
 	"github.com/grafana/grafana-openapi-client-go/models"
 	"github.com/grafana/grafana-operator/v5/pkg/gtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -41,12 +44,15 @@ import (
 )
 
 const (
-	conditionAlertGroupSynchronized = "AlertGroupSynchronized"
-	conditionReasonInvalidDuration  = "InvalidDuration"
+	conditionAlertGroupSynchronized       = "AlertGroupSynchronized"
+	conditionReasonInvalidDuration        = "InvalidDuration"
+	conditionReasonMissingFolderReference = "MissingFolderReference"
 
 	LogMsgMissingFolderReference = "folder uid not found, AlertRuleGroup must include a folder reference (folderUID/folderRef)"
 	LogMsgConvertingToAPIModel   = "failed to convert GrafanaAlertRuleGroup to Grafana model"
 )
+
+var errEmptyFolderUID = errors.New("empty folder uid")
 
 // GrafanaAlertRuleGroupReconciler reconciles a GrafanaAlertRuleGroup object
 type GrafanaAlertRuleGroupReconciler struct {
@@ -113,9 +119,9 @@ func (r *GrafanaAlertRuleGroupReconciler) Reconcile(ctx context.Context, req ctr
 	if len(instances) == 0 {
 		setNoMatchingInstancesCondition(&cr.Status.Conditions, cr.Generation, err)
 		meta.RemoveStatusCondition(&cr.Status.Conditions, conditionAlertGroupSynchronized)
-		log.Error(ErrNoMatchingInstances, LogMsgNoMatchingInstances)
+		log.Info(LogMsgNoMatchingInstances)
 
-		return ctrl.Result{}, fmt.Errorf("%s: %w", LogMsgNoMatchingInstances, ErrNoMatchingInstances)
+		return ctrl.Result{RequeueAfter: r.Cfg.requeueAfter(cr.Spec.ResyncPeriod)}, nil
 	}
 
 	removeNoMatchingInstance(&cr.Status.Conditions)
@@ -128,8 +134,11 @@ func (r *GrafanaAlertRuleGroupReconciler) Reconcile(ctx context.Context, req ctr
 	}
 
 	if folderUID == "" {
-		log.Error(err, LogMsgMissingFolderReference)
-		return ctrl.Result{}, fmt.Errorf("%s: %w", LogMsgMissingFolderReference, err)
+		setInvalidSpec(&cr.Status.Conditions, cr.Generation, conditionReasonMissingFolderReference, LogMsgMissingFolderReference)
+		meta.RemoveStatusCondition(&cr.Status.Conditions, conditionAlertGroupSynchronized)
+		log.Error(errEmptyFolderUID, LogMsgMissingFolderReference)
+
+		return ctrl.Result{}, fmt.Errorf("%s: %w", LogMsgMissingFolderReference, errEmptyFolderUID)
 	}
 
 	var disableProvenance *string
@@ -389,12 +398,16 @@ func (r *GrafanaAlertRuleGroupReconciler) finalize(ctx context.Context, cr *v1be
 
 	folderUID, err := getFolderUID(ctx, r.Client, cr)
 	if err != nil {
-		log.V(1).Info("Skipping Grafana finalize as folder no longer exists")
+		if !apierrors.IsNotFound(err) && !errors.Is(err, errFolderUIDMismatch) {
+			return fmt.Errorf("%s: %w", LogMsgResolvingFolderUID, err)
+		}
+
+		log.V(1).Info("Skipping Grafana finalize as folder cannot be resolved")
 
 		isCleanupInGrafanaRequired = false
 	}
 
-	instances, err := GetScopedMatchingInstances(ctx, r.Client, cr)
+	instances, err := getScopedMatchingInstancesForFinalize(ctx, r.Client, cr)
 	if err != nil {
 		log.Error(err, LogMsgGettingInstances)
 		return fmt.Errorf("%s: %w", LogMsgGettingInstances, err)
@@ -429,7 +442,8 @@ func (r *GrafanaAlertRuleGroupReconciler) finalize(ctx context.Context, cr *v1be
 // SetupWithManager sets up the controller with the Manager.
 func (r *GrafanaAlertRuleGroupReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&v1beta1.GrafanaAlertRuleGroup{}).
-		WithEventFilter(ignoreStatusUpdates()).
+		For(&v1beta1.GrafanaAlertRuleGroup{}, builder.WithPredicates(ignoreStatusUpdates())).
+		Watches(&v1beta1.Grafana{}, enqueueAllOf(mgr.GetClient(), &v1beta1.GrafanaAlertRuleGroup{}), builder.WithPredicates(grafanaBecameSelectable())).
+		WithOptions(controller.Options{RateLimiter: defaultRateLimiter()}).
 		Complete(r)
 }

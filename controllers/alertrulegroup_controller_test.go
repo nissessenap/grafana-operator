@@ -1,7 +1,9 @@
 package controllers
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 	"time"
 
@@ -14,6 +16,10 @@ import (
 	"github.com/stretchr/testify/require"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	. "github.com/onsi/ginkgo/v2"
 )
@@ -65,7 +71,6 @@ var _ = Describe("AlertRulegroup Reconciler: Provoke Conditions", func() {
 				Type:   conditionNoMatchingInstance,
 				Reason: conditionReasonEmptyAPIReply,
 			},
-			wantErr: ErrNoMatchingInstances.Error(),
 		},
 		{
 			name: "Failed to apply to instance",
@@ -433,4 +438,87 @@ func TestGrafanaAlertRuleGroupMatchesStateInGrafanaNormalizesEquivalentQueryMode
 	assert.True(t, reconciler.matchesStateInGrafana(true, &model, &provisioning.GetAlertRuleGroupOK{
 		Payload: &remoteModel,
 	}))
+}
+
+func TestGrafanaAlertRuleGroupFinalizeFolderLookup(t *testing.T) {
+	errTransient := errors.New("etcdserver: request timed out")
+
+	mismatchedFolder := &v1beta1.GrafanaFolder{
+		Namespace: "default",
+		Name:      "test-folder",
+		Status: v1beta1.GrafanaFolderStatus{
+			GrafanaCommonStatus: v1beta1.GrafanaCommonStatus{
+				Conditions: []metav1.Condition{{
+					Type:    conditionFolderUIDMismatch,
+					Status:  metav1.ConditionTrue,
+					Reason:  "UIDMismatch",
+					Message: "uid was inferred",
+				}},
+			},
+		},
+	}
+
+	tests := []struct {
+		name      string
+		folder    *v1beta1.GrafanaFolder
+		folderErr error
+		wantErr   error
+	}{
+		{
+			name:      "transient folder lookup failure is returned for a retry",
+			folderErr: errTransient,
+			wantErr:   errTransient,
+		},
+		{
+			name: "missing folder does not block finalize",
+		},
+		{
+			name:   "folder uid mismatch does not block finalize",
+			folder: mismatchedFolder,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := runtime.NewScheme()
+			require.NoError(t, v1beta1.AddToScheme(s))
+
+			builder := fake.NewClientBuilder().WithScheme(s)
+			if tt.folder != nil {
+				builder = builder.WithObjects(tt.folder)
+			}
+
+			cl := builder.
+				WithInterceptorFuncs(interceptor.Funcs{
+					Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+						if _, ok := obj.(*v1beta1.GrafanaFolder); ok && tt.folderErr != nil {
+							return tt.folderErr
+						}
+
+						return cl.Get(ctx, key, obj, opts...)
+					},
+				}).
+				Build()
+
+			cr := &v1beta1.GrafanaAlertRuleGroup{
+				Namespace: "default",
+				Name:      "test-group",
+				Spec: v1beta1.GrafanaAlertRuleGroupSpec{
+					GrafanaCommonSpec: v1beta1.GrafanaCommonSpec{
+						InstanceSelector: &metav1.LabelSelector{},
+					},
+					FolderRef: "test-folder",
+				},
+			}
+
+			r := &GrafanaAlertRuleGroupReconciler{Client: cl, Scheme: s}
+
+			err := r.finalize(t.Context(), cr)
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
 }

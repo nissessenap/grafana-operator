@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -274,11 +275,16 @@ func reconcileAndValidateCondition(r GrafanaCommonReconciler, cr v1beta1.CommonR
 
 	req := tk8s.GetRequest(t, cr)
 
-	_, err = r.Reconcile(testCtx, req)
+	res, err := r.Reconcile(testCtx, req)
 	if wantErr == "" {
 		require.NoError(t, err)
 	} else {
 		require.ErrorContains(t, err, wantErr)
+	}
+
+	// Waiting for an instance is not an error, the resource is picked up again by the Grafana watch or the resync
+	if condition.Type == conditionNoMatchingInstance {
+		assert.GreaterOrEqual(t, res.RequeueAfter, time.Minute)
 	}
 
 	err = r.Get(testCtx, req.NamespacedName, cr)

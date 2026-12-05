@@ -2,7 +2,6 @@ package client
 
 import (
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -16,7 +15,19 @@ import (
 
 const GrafanaVersionEndpoint = "/frontend/settings"
 
-func NewHTTPClient(cr *v1beta1.Grafana, tlsConfig *tls.Config) *http.Client {
+// NewHTTPClient returns a client for the Grafana instance described by cr.
+// The underlying connections are reused between calls, credentials are not part of the client.
+func NewHTTPClient(ctx context.Context, cl client.Client, cr *v1beta1.Grafana) (*http.Client, error) {
+	tlsSettings, err := loadTLSSettings(ctx, cl, cr)
+	if err != nil {
+		return nil, fmt.Errorf("building tls config: %w", err)
+	}
+
+	instanceTransport, err := instanceTransports.get(cr, tlsSettings)
+	if err != nil {
+		return nil, fmt.Errorf("building tls config: %w", err)
+	}
+
 	var timeout time.Duration
 	if cr.Spec.Client != nil && cr.Spec.Client.TimeoutSeconds != nil {
 		timeout = max(time.Duration(*cr.Spec.Client.TimeoutSeconds), 0)
@@ -24,27 +35,25 @@ func NewHTTPClient(cr *v1beta1.Grafana, tlsConfig *tls.Config) *http.Client {
 		timeout = 10
 	}
 
-	transport := NewInstrumentedRoundTripper(cr.IsExternal(), tlsConfig, metrics.GrafanaAPIRequests.MustCurryWith(prometheus.Labels{
+	transport := newInstrumentedRoundTripper(instanceTransport, metrics.GrafanaAPIRequests.MustCurryWith(prometheus.Labels{
 		"instance_namespace": cr.Namespace,
 		"instance_name":      cr.Name,
 	}))
-	if cr.Spec.Client != nil && cr.Spec.Client.Headers != nil {
-		transport.(*instrumentedRoundTripper).addHeaders(cr.Spec.Client.Headers) //nolint:errcheck
+	if cr.Spec.Client != nil {
+		transport.addHeaders(cr.Spec.Client.Headers)
 	}
 
 	return &http.Client{
 		Transport: transport,
 		Timeout:   time.Second * timeout,
-	}
+	}, nil
 }
 
 func GetGrafanaVersion(ctx context.Context, cl client.Client, cr *v1beta1.Grafana) (string, error) {
-	tlsConfig, err := buildTLSConfiguration(ctx, cl, cr)
+	httpClient, err := NewHTTPClient(ctx, cl, cr)
 	if err != nil {
-		return "", fmt.Errorf("building tls config: %w", err)
+		return "", err
 	}
-
-	httpClient := NewHTTPClient(cr, tlsConfig)
 
 	gURL, err := ParseAdminURL(cr.Status.AdminURL)
 	if err != nil {
@@ -87,12 +96,10 @@ func GetGrafanaVersion(ctx context.Context, cl client.Client, cr *v1beta1.Grafan
 }
 
 func GetAuthenticationStatus(ctx context.Context, cl client.Client, cr *v1beta1.Grafana) (bool, error) {
-	tlsConfig, err := buildTLSConfiguration(ctx, cl, cr)
+	httpClient, err := NewHTTPClient(ctx, cl, cr)
 	if err != nil {
-		return false, fmt.Errorf("building tls config: %w", err)
+		return false, err
 	}
-
-	httpClient := NewHTTPClient(cr, tlsConfig)
 
 	gURL, err := ParseAdminURL(cr.Status.AdminURL)
 	if err != nil {

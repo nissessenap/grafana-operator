@@ -37,7 +37,9 @@ import (
 	genapi "github.com/grafana/grafana-openapi-client-go/client"
 	"k8s.io/apimachinery/pkg/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -130,9 +132,9 @@ func (r *GrafanaFolderReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		cr.Status.NoMatchingInstances = true
 		setNoMatchingInstancesCondition(&cr.Status.Conditions, cr.Generation, err)
 		meta.RemoveStatusCondition(&cr.Status.Conditions, conditionFolderSynchronized)
-		log.Error(ErrNoMatchingInstances, LogMsgNoMatchingInstances)
+		log.Info(LogMsgNoMatchingInstances)
 
-		return ctrl.Result{}, fmt.Errorf("%s: %w", LogMsgNoMatchingInstances, ErrNoMatchingInstances)
+		return ctrl.Result{RequeueAfter: r.Cfg.requeueAfter(cr.Spec.ResyncPeriod)}, nil
 	}
 
 	cr.Status.NoMatchingInstances = false
@@ -181,9 +183,7 @@ func (r *GrafanaFolderReconciler) finalize(ctx context.Context, cr *v1beta1.Graf
 	log := logf.FromContext(ctx)
 	log.Info("Finalizing GrafanaFolder")
 
-	uid := cr.GetGrafanaUID()
-
-	instances, err := GetScopedMatchingInstances(ctx, r.Client, cr)
+	instances, err := getScopedMatchingInstancesForFinalize(ctx, r.Client, cr)
 	if err != nil {
 		log.Error(err, LogMsgGettingInstances)
 		return fmt.Errorf("%s: %w", LogMsgGettingInstances, err)
@@ -192,6 +192,12 @@ func (r *GrafanaFolderReconciler) finalize(ctx context.Context, cr *v1beta1.Graf
 	params := folders.NewDeleteFolderParams().WithForceDeleteRules(new(true))
 
 	for _, grafana := range instances {
+		// A folder matched by title is tracked with the UID assigned by Grafana, not the UID of the CR.
+		uid := cr.GetGrafanaUID()
+		if found, trackedUID := grafana.Status.Folders.Find(cr.Namespace, cr.Name); found {
+			uid = *trackedUID
+		}
+
 		gClient, err := grafanaclient.NewGeneratedGrafanaClient(ctx, r.Client, &grafana)
 		if err != nil {
 			return err
@@ -233,7 +239,7 @@ func (r *GrafanaFolderReconciler) onFolderCreated(ctx context.Context, grafana *
 	// Update when missing, the CR is updated or parentFolder has changed.
 	if exists && cr.Unchanged() && parentFolderUID == remoteParent {
 		log.V(1).Info("folder unchanged. skipping remaining requests")
-		return remoteUID, nil
+		return remoteUID, grafana.AddNamespacedResource(ctx, r.Client, cr, cr.NamespacedResource(remoteUID))
 	}
 
 	if exists {
@@ -363,8 +369,9 @@ func buildUIDMismatchCondition(generation int64, uidMismatches map[string]string
 // SetupWithManager sets up the controller with the Manager.
 func (r *GrafanaFolderReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&v1beta1.GrafanaFolder{}).
-		WithEventFilter(ignoreStatusUpdates()).
+		For(&v1beta1.GrafanaFolder{}, builder.WithPredicates(ignoreStatusUpdates())).
+		Watches(&v1beta1.Grafana{}, enqueueAllOf(mgr.GetClient(), &v1beta1.GrafanaFolder{}), builder.WithPredicates(grafanaBecameSelectable())).
+		WithOptions(controller.Options{RateLimiter: defaultRateLimiter()}).
 		Complete(r)
 }
 

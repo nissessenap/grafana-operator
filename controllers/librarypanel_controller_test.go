@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http/httptest"
 
+	"github.com/grafana/grafana-openapi-client-go/models"
 	"github.com/grafana/grafana-operator/v5/api/v1beta1"
 	grafanaclient "github.com/grafana/grafana-operator/v5/controllers/client"
 	"github.com/grafana/grafana-operator/v5/pkg/tk8s"
@@ -46,7 +47,6 @@ var _ = Describe("LibraryPanel Reconciler: Provoke Conditions", func() {
 				Type:   conditionNoMatchingInstance,
 				Reason: conditionReasonEmptyAPIReply,
 			},
-			wantErr: ErrNoMatchingInstances.Error(),
 		},
 		{
 			name: "Failed to apply to instance",
@@ -182,6 +182,92 @@ var _ = Describe("LibraryPanel Reconciler", Ordered, func() {
 		assert.Contains(t, panel.String(), name2)
 
 		// Cleanup
+		err = cl.Delete(testCtx, cr)
+		require.NoError(t, err)
+
+		_, err = r.Reconcile(testCtx, req)
+		require.NoError(t, err)
+	})
+})
+
+var _ = Describe("LibraryPanel Reconciler: folder", Ordered, func() {
+	t := GinkgoT()
+
+	const (
+		uid     = "folder-library-panel"
+		folderA = "library-panel-folder-a"
+		folderB = "library-panel-folder-b"
+	)
+
+	It("moves librarypanel in Grafana upon folder change", func() {
+		gClient, err := grafanaclient.NewGeneratedGrafanaClient(testCtx, cl, externalGrafanaCr)
+		require.NoError(t, err)
+
+		for _, folderUID := range []string{folderA, folderB} {
+			_, err = gClient.Folders.CreateFolder(&models.CreateFolderCommand{ //nolint:errcheck
+				Title: folderUID,
+				UID:   folderUID,
+			})
+			require.NoError(t, err)
+		}
+
+		cr := &v1beta1.GrafanaLibraryPanel{
+			Namespace: "default",
+			Name:      uid,
+			Spec: v1beta1.GrafanaLibraryPanelSpec{
+				GrafanaCommonSpec: commonSpecSynchronized,
+				GrafanaContentSpec: v1beta1.GrafanaContentSpec{
+					JSON: fmt.Sprintf(`{ "name": "%s", "uid": "%s", "type": "text", "model": {} }`, uid, uid),
+				},
+				FolderUID: folderA,
+			},
+		}
+
+		r := &GrafanaLibraryPanelReconciler{Client: cl, Scheme: cl.Scheme()}
+		req := tk8s.GetRequest(t, cr)
+
+		err = cl.Create(testCtx, cr)
+		require.NoError(t, err)
+
+		getPanel := func() *models.LibraryElementDTO {
+			GinkgoHelper()
+
+			panel, err := gClient.LibraryElements.GetLibraryElementByUID(uid)
+			require.NoError(t, err)
+
+			return panel.Payload.Result
+		}
+
+		_, err = r.Reconcile(testCtx, req)
+		require.NoError(t, err)
+		assert.Equal(t, folderA, getPanel().FolderUID)
+
+		By("changing .spec.folderUID")
+
+		err = cl.Get(testCtx, req.NamespacedName, cr)
+		require.NoError(t, err)
+
+		cr.Spec.FolderUID = folderB
+
+		err = cl.Update(testCtx, cr)
+		require.NoError(t, err)
+
+		_, err = r.Reconcile(testCtx, req)
+		require.NoError(t, err)
+		assert.Equal(t, folderB, getPanel().FolderUID)
+
+		By("reconciling without changes")
+
+		version := getPanel().Version
+
+		_, err = r.Reconcile(testCtx, req)
+		require.NoError(t, err)
+		assert.Equal(t, version, getPanel().Version)
+
+		// Cleanup
+		err = cl.Get(testCtx, req.NamespacedName, cr)
+		require.NoError(t, err)
+
 		err = cl.Delete(testCtx, cr)
 		require.NoError(t, err)
 

@@ -142,9 +142,17 @@ func (r *GrafanaServiceAccountReconciler) Reconcile(ctx context.Context, req ctr
 	meta.RemoveStatusCondition(&cr.Status.Conditions, conditionServiceAccountSynchronized)
 
 	grafana, err := r.lookupGrafana(ctx, cr)
+	if errors.Is(err, ErrInstancesNotReady) {
+		setNoMatchingInstancesCondition(&cr.Status.Conditions, cr.Generation, err)
+		meta.RemoveStatusCondition(&cr.Status.Conditions, conditionServiceAccountSynchronized)
+		log.Info(LogMsgNoMatchingInstances, "reason", err.Error())
+
+		return ctrl.Result{RequeueAfter: r.Cfg.requeueAfter(cr.Spec.ResyncPeriod)}, nil
+	}
+
 	if err != nil {
 		setNoMatchingInstancesCondition(&cr.Status.Conditions, cr.Generation, err)
-		meta.RemoveStatusCondition(&cr.Status.Conditions, conditionContactPointSynchronized)
+		meta.RemoveStatusCondition(&cr.Status.Conditions, conditionServiceAccountSynchronized)
 		log.Error(err, LogMsgGettingInstances)
 
 		return ctrl.Result{}, fmt.Errorf("%s: %w", LogMsgGettingInstances, err)
@@ -152,10 +160,10 @@ func (r *GrafanaServiceAccountReconciler) Reconcile(ctx context.Context, req ctr
 
 	if grafana == nil {
 		setNoMatchingInstancesCondition(&cr.Status.Conditions, cr.Generation, err)
-		meta.RemoveStatusCondition(&cr.Status.Conditions, conditionContactPointSynchronized)
-		log.Error(ErrNoMatchingInstances, LogMsgNoMatchingInstances)
+		meta.RemoveStatusCondition(&cr.Status.Conditions, conditionServiceAccountSynchronized)
+		log.Info(LogMsgNoMatchingInstances)
 
-		return ctrl.Result{}, fmt.Errorf("%s: %w", LogMsgNoMatchingInstances, ErrNoMatchingInstances)
+		return ctrl.Result{RequeueAfter: r.Cfg.requeueAfter(cr.Spec.ResyncPeriod)}, nil
 	}
 
 	removeNoMatchingInstance(&cr.Status.Conditions)
@@ -194,11 +202,11 @@ func (r *GrafanaServiceAccountReconciler) finalize(ctx context.Context, cr *v1be
 	// Get the Grafana CR for deletion
 	grafana, err := r.lookupGrafana(ctx, cr)
 	if err != nil {
-		if apierrors.IsNotFound(err) {
-			return nil
-		}
-
 		return err
+	}
+
+	if grafana == nil {
+		return nil
 	}
 
 	gClient, err := grafanaclient.NewGeneratedGrafanaClient(ctx, r.Client, grafana)
@@ -264,8 +272,8 @@ func (r *GrafanaServiceAccountReconciler) lookupGrafana(
 	}
 
 	// Check if Grafana instance is ready
-	if grafana.Status.Stage != v1beta1.OperatorStageComplete || grafana.Status.StageStatus != v1beta1.OperatorStageResultSuccess {
-		return nil, fmt.Errorf("Grafana instance %q is not ready (stage: %q, status: %q)", cr.Spec.InstanceName, grafana.Status.Stage, grafana.Status.StageStatus) //nolint:staticcheck
+	if !isGrafanaReady(&grafana) {
+		return nil, fmt.Errorf("%w: %q (stage: %q, status: %q)", ErrInstancesNotReady, cr.Spec.InstanceName, grafana.Status.Stage, grafana.Status.StageStatus)
 	}
 
 	return &grafana, nil
@@ -901,6 +909,7 @@ func (r *GrafanaServiceAccountReconciler) SetupWithManager(mgr ctrl.Manager) err
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&v1beta1.GrafanaServiceAccount{}, builder.WithPredicates(ignoreStatusUpdates())).
 		Owns(&corev1.Secret{}).
+		Watches(&v1beta1.Grafana{}, enqueueAllOf(mgr.GetClient(), &v1beta1.GrafanaServiceAccount{}), builder.WithPredicates(grafanaBecameSelectable())).
 		WithOptions(controller.Options{RateLimiter: defaultRateLimiter()}).
 		Complete(r)
 }
