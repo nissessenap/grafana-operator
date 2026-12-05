@@ -2,8 +2,15 @@ package controllers
 
 import (
 	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"testing"
 
+	genapi "github.com/grafana/grafana-openapi-client-go/client"
+	"github.com/grafana/grafana-openapi-client-go/client/datasources"
+	"github.com/grafana/grafana-openapi-client-go/models"
 	"github.com/grafana/grafana-operator/v5/api/v1beta1"
 	grafanaclient "github.com/grafana/grafana-operator/v5/controllers/client"
 	"github.com/grafana/grafana-operator/v5/pkg/tk8s"
@@ -41,6 +48,133 @@ func TestGetDatasourceContent(t *testing.T) {
 		assert.NotEmpty(t, hash)
 		assert.Equal(t, want, got)
 	})
+}
+
+func TestDatasourceExists(t *testing.T) {
+	const (
+		listPath = "GET /api/datasources"
+		byUID    = "GET /api/datasources/uid/cr-uid"
+	)
+
+	respond := func(status int, body string) http.HandlerFunc {
+		return func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(status)
+			fmt.Fprint(w, body)
+		}
+	}
+
+	notFound := respond(http.StatusNotFound, `{"message": "Data source not found"}`)
+	serverError := respond(http.StatusInternalServerError, `{"message": "boom"}`)
+	list := respond(http.StatusOK, `[
+		{"uid": "other-uid", "name": "other"},
+		{"uid": "remote-uid", "name": "prometheus"}
+	]`)
+
+	tests := []struct {
+		name       string
+		handlers   map[string]http.HandlerFunc
+		wantExists bool
+		wantUID    string
+		wantErr    string
+		wantCalls  []string
+	}{
+		{
+			name: "found by uid without listing",
+			handlers: map[string]http.HandlerFunc{
+				byUID:    respond(http.StatusOK, `{"uid": "cr-uid", "name": "renamed-in-grafana"}`),
+				listPath: list,
+			},
+			wantExists: true,
+			wantUID:    "cr-uid",
+			wantCalls:  []string{byUID},
+		},
+		{
+			name: "unknown uid is adopted by name",
+			handlers: map[string]http.HandlerFunc{
+				byUID:    notFound,
+				listPath: list,
+			},
+			wantExists: true,
+			wantUID:    "remote-uid",
+			wantCalls:  []string{byUID, listPath},
+		},
+		{
+			name: "not found by uid or name",
+			handlers: map[string]http.HandlerFunc{
+				byUID:    notFound,
+				listPath: respond(http.StatusOK, `[]`),
+			},
+			wantCalls: []string{byUID, listPath},
+		},
+		{
+			name: "uid lookup failure is not treated as missing",
+			handlers: map[string]http.HandlerFunc{
+				byUID:    serverError,
+				listPath: list,
+			},
+			wantErr:   "fetching data source by uid cr-uid",
+			wantCalls: []string{byUID},
+		},
+		{
+			name: "forbidden uid lookup is not treated as missing",
+			handlers: map[string]http.HandlerFunc{
+				byUID:    respond(http.StatusForbidden, `{"message": "forbidden"}`),
+				listPath: list,
+			},
+			wantErr:   "fetching data source by uid cr-uid",
+			wantCalls: []string{byUID},
+		},
+		{
+			name: "list failure",
+			handlers: map[string]http.HandlerFunc{
+				byUID:    notFound,
+				listPath: serverError,
+			},
+			wantErr:   "fetching data sources",
+			wantCalls: []string{byUID, listPath},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var calls []string
+
+			mux := http.NewServeMux()
+			for pattern, handler := range tt.handlers {
+				mux.HandleFunc(pattern, func(w http.ResponseWriter, req *http.Request) {
+					calls = append(calls, pattern)
+
+					handler(w, req)
+				})
+			}
+
+			ts := httptest.NewServer(mux)
+			t.Cleanup(ts.Close)
+
+			u, err := url.Parse(ts.URL)
+			require.NoError(t, err)
+
+			gClient := genapi.NewHTTPClientWithConfig(nil, &genapi.TransportConfig{
+				Schemes:  []string{u.Scheme},
+				Host:     u.Host,
+				BasePath: "/api",
+			})
+
+			r := &GrafanaDatasourceReconciler{}
+
+			exists, uid, err := r.Exists(gClient, "cr-uid", "prometheus")
+			if tt.wantErr == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tt.wantErr)
+			}
+
+			assert.Equal(t, tt.wantExists, exists)
+			assert.Equal(t, tt.wantUID, uid)
+			assert.Equal(t, tt.wantCalls, calls)
+		})
+	}
 }
 
 func TestDatasourceIndexing(t *testing.T) {
@@ -284,6 +418,146 @@ var _ = Describe("Datasource: substitute reference values", func() {
 		require.NoError(t, err)
 
 		assert.Equal(t, "substituted", jsonData.ExemplarTraceIDDestinations[1].Name)
+	})
+})
+
+var _ = Describe("Datasource: match existing datasources in Grafana", func() {
+	t := GinkgoT()
+
+	selector := &metav1.LabelSelector{
+		MatchLabels: map[string]string{
+			"dashboards": "grafana",
+		},
+	}
+
+	It("matches a datasource with the same name and an unknown uid instead of creating a duplicate", func() {
+		gClient, err := grafanaclient.NewGeneratedGrafanaClient(testCtx, cl, externalGrafanaCr)
+		require.NoError(t, err)
+
+		const name = "adopted-prometheus"
+
+		existing := &models.AddDataSourceCommand{
+			UID:    "pre-existing",
+			Name:   name,
+			Type:   "prometheus",
+			Access: "proxy",
+			URL:    "https://demo.promlabs.com",
+		}
+
+		_, err = gClient.Datasources.AddDataSource(existing) //nolint:errcheck
+		require.NoError(t, err)
+
+		ds := &v1beta1.GrafanaDatasource{
+			Namespace: "default",
+			Name:      "adopt-by-name",
+			Spec: v1beta1.GrafanaDatasourceSpec{
+				GrafanaCommonSpec: v1beta1.GrafanaCommonSpec{InstanceSelector: selector},
+				CustomUID:         "adopt-by-name",
+				Datasource: &v1beta1.GrafanaDatasourceInternal{
+					Name:   name,
+					Type:   "prometheus",
+					Access: "proxy",
+					URL:    "https://demo.promlabs.com",
+				},
+			},
+		}
+
+		err = cl.Create(testCtx, ds)
+		require.NoError(t, err)
+
+		r := GrafanaDatasourceReconciler{Client: cl, Scheme: cl.Scheme()}
+		req := tk8s.GetRequest(t, ds)
+
+		DeferCleanup(func() {
+			err := cl.Delete(testCtx, ds)
+			require.NoError(t, err)
+
+			_, err = r.Reconcile(testCtx, req)
+			require.NoError(t, err)
+
+			items, err := gClient.Datasources.GetDataSources()
+			require.NoError(t, err)
+
+			for _, item := range items.Payload {
+				if item.Name == name {
+					_, err = gClient.Datasources.DeleteDataSourceByUID(item.UID) //nolint:errcheck
+					require.NoError(t, err)
+				}
+			}
+		})
+
+		// Depending on the Grafana version, the update is rejected because it changes the uid.
+		// Either way the existing datasource must be updated rather than a new one created.
+		_, err = r.Reconcile(testCtx, req)
+		if err != nil {
+			require.ErrorContains(t, err, "updateDataSourceByUID")
+		}
+
+		items, err := gClient.Datasources.GetDataSources()
+		require.NoError(t, err)
+
+		var uids []string
+
+		for _, item := range items.Payload {
+			if item.Name == name {
+				uids = append(uids, item.UID)
+			}
+		}
+
+		require.Len(t, uids, 1)
+	})
+
+	It("replaces the datasource when .spec.datasource.uid changes", func() {
+		gClient, err := grafanaclient.NewGeneratedGrafanaClient(testCtx, cl, externalGrafanaCr)
+		require.NoError(t, err)
+
+		ds := &v1beta1.GrafanaDatasource{
+			Namespace: "default",
+			Name:      "change-uid",
+			Spec: v1beta1.GrafanaDatasourceSpec{
+				GrafanaCommonSpec: v1beta1.GrafanaCommonSpec{InstanceSelector: selector},
+				Datasource: &v1beta1.GrafanaDatasourceInternal{
+					UID:    "change-uid-old",
+					Name:   "change-uid-prometheus",
+					Type:   "prometheus",
+					Access: "proxy",
+					URL:    "https://demo.promlabs.com",
+				},
+			},
+		}
+
+		err = cl.Create(testCtx, ds)
+		require.NoError(t, err)
+
+		r := GrafanaDatasourceReconciler{Client: cl, Scheme: cl.Scheme()}
+		req := tk8s.GetRequest(t, ds)
+
+		_, err = r.Reconcile(testCtx, req)
+		require.NoError(t, err)
+
+		_, err = gClient.Datasources.GetDataSourceByUID("change-uid-old") //nolint:errcheck
+		require.NoError(t, err)
+
+		err = cl.Get(testCtx, req.NamespacedName, ds)
+		require.NoError(t, err)
+
+		ds.Spec.Datasource.UID = "change-uid-new"
+		err = cl.Update(testCtx, ds)
+		require.NoError(t, err)
+
+		// The first reconcile deletes the old datasource and requeues
+		_, err = r.Reconcile(testCtx, req)
+		require.NoError(t, err)
+
+		_, err = gClient.Datasources.GetDataSourceByUID("change-uid-old") //nolint:errcheck
+		require.Error(t, err)
+		assert.True(t, IsErrorType[*datasources.GetDataSourceByUIDNotFound](err))
+
+		_, err = r.Reconcile(testCtx, req)
+		require.NoError(t, err)
+
+		_, err = gClient.Datasources.GetDataSourceByUID("change-uid-new") //nolint:errcheck
+		require.NoError(t, err)
 	})
 })
 
