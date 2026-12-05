@@ -18,7 +18,6 @@ package controllers
 
 import (
 	"context"
-	"errors"
 	"fmt"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -142,7 +141,7 @@ func (r *GrafanaMuteTimingReconciler) reconcileWithInstance(ctx context.Context,
 	_, err = r.getMuteTimingByName(ctx, cr.Spec.Name, instance)
 
 	shouldCreate := false
-	if errors.Is(err, provisioning.NewGetMuteTimingNotFound()) {
+	if IsErrorType[*provisioning.GetMuteTimingNotFound](err) {
 		shouldCreate = true
 	} else if err != nil {
 		return fmt.Errorf("getting mute timing by name: %w", err)
