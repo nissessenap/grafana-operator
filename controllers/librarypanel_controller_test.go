@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http/httptest"
 
+	"github.com/grafana/grafana-openapi-client-go/models"
 	"github.com/grafana/grafana-operator/v5/api/v1beta1"
 	grafanaclient "github.com/grafana/grafana-operator/v5/controllers/client"
 	"github.com/grafana/grafana-operator/v5/pkg/tk8s"
@@ -186,6 +187,150 @@ var _ = Describe("LibraryPanel Reconciler", Ordered, func() {
 		require.NoError(t, err)
 
 		_, err = r.Reconcile(testCtx, req)
+		require.NoError(t, err)
+	})
+})
+
+var _ = Describe("LibraryPanel Reconciler: folder", Ordered, func() {
+	t := GinkgoT()
+
+	const (
+		uid        = "folder-library-panel"
+		folderA    = "library-panel-folder-a"
+		folderB    = "library-panel-folder-b"
+		folderName = "library-panel-folder-ref"
+	)
+
+	It("moves librarypanel in Grafana upon folder change", func() {
+		gClient, err := grafanaclient.NewGeneratedGrafanaClient(testCtx, cl, externalGrafanaCr)
+		require.NoError(t, err)
+
+		for _, folderUID := range []string{folderA, folderB} {
+			_, err = gClient.Folders.CreateFolder(&models.CreateFolderCommand{ //nolint:errcheck
+				Title: folderUID,
+				UID:   folderUID,
+			})
+			require.NoError(t, err)
+		}
+
+		folder := &v1beta1.GrafanaFolder{
+			Namespace: "default",
+			Name:      folderName,
+			Spec: v1beta1.GrafanaFolderSpec{
+				GrafanaCommonSpec: commonSpecSynchronized,
+			},
+		}
+
+		err = cl.Create(testCtx, folder)
+		require.NoError(t, err)
+
+		folderReconciler := &GrafanaFolderReconciler{Client: cl, Scheme: cl.Scheme()}
+		folderReq := tk8s.GetRequest(t, folder)
+
+		_, err = folderReconciler.Reconcile(testCtx, folderReq)
+		require.NoError(t, err)
+
+		cr := &v1beta1.GrafanaLibraryPanel{
+			Namespace: "default",
+			Name:      uid,
+			Spec: v1beta1.GrafanaLibraryPanelSpec{
+				GrafanaCommonSpec: commonSpecSynchronized,
+				GrafanaContentSpec: v1beta1.GrafanaContentSpec{
+					JSON: fmt.Sprintf(`{ "name": "%s", "uid": "%s", "type": "text", "model": {} }`, uid, uid),
+				},
+				FolderUID: folderA,
+			},
+		}
+
+		key := types.NamespacedName{
+			Namespace: cr.Namespace,
+			Name:      cr.Name,
+		}
+
+		r := &GrafanaLibraryPanelReconciler{Client: cl, Scheme: cl.Scheme()}
+		req := tk8s.GetRequest(t, cr)
+
+		err = cl.Create(testCtx, cr)
+		require.NoError(t, err)
+
+		reconcileWithFolder := func(folderUID, folderRef string) error {
+			GinkgoHelper()
+
+			cr := &v1beta1.GrafanaLibraryPanel{}
+			err := cl.Get(testCtx, key, cr)
+			require.NoError(t, err)
+
+			cr.Spec.FolderUID = folderUID
+			cr.Spec.FolderRef = folderRef
+
+			err = cl.Update(testCtx, cr)
+			require.NoError(t, err)
+
+			_, err = r.Reconcile(testCtx, req)
+
+			return err
+		}
+
+		getPanel := func() *models.LibraryElementDTO {
+			GinkgoHelper()
+
+			panel, err := gClient.LibraryElements.GetLibraryElementByUID(uid)
+			require.NoError(t, err)
+
+			return panel.Payload.Result
+		}
+
+		_, err = r.Reconcile(testCtx, req)
+		require.NoError(t, err)
+		assert.Equal(t, folderA, getPanel().FolderUID)
+
+		By("changing .spec.folderUID")
+		require.NoError(t, reconcileWithFolder(folderB, ""))
+		assert.Equal(t, folderB, getPanel().FolderUID)
+
+		By("switching to .spec.folderRef")
+		require.NoError(t, reconcileWithFolder("", folderName))
+		assert.Equal(t, string(folder.UID), getPanel().FolderUID)
+
+		By("reconciling without changes")
+
+		version := getPanel().Version
+
+		_, err = r.Reconcile(testCtx, req)
+		require.NoError(t, err)
+		assert.Equal(t, version, getPanel().Version)
+
+		By("removing the folder")
+		require.NoError(t, reconcileWithFolder("", ""))
+		assert.Equal(t, libraryPanelRootFolderUID, getPanel().FolderUID)
+
+		version = getPanel().Version
+
+		_, err = r.Reconcile(testCtx, req)
+		require.NoError(t, err)
+		assert.Equal(t, version, getPanel().Version)
+
+		By("pointing to a folder missing in Grafana")
+
+		err = reconcileWithFolder("library-panel-folder-missing", "")
+		require.ErrorContains(t, err, LogMsgApplyErrors)
+		assert.Equal(t, libraryPanelRootFolderUID, getPanel().FolderUID)
+
+		// Cleanup
+		cr = &v1beta1.GrafanaLibraryPanel{}
+		err = cl.Get(testCtx, key, cr)
+		require.NoError(t, err)
+
+		err = cl.Delete(testCtx, cr)
+		require.NoError(t, err)
+
+		_, err = r.Reconcile(testCtx, req)
+		require.NoError(t, err)
+
+		err = cl.Delete(testCtx, folder)
+		require.NoError(t, err)
+
+		_, err = folderReconciler.Reconcile(testCtx, folderReq)
 		require.NoError(t, err)
 	})
 })

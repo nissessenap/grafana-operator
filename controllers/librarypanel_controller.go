@@ -17,6 +17,7 @@ limitations under the License.
 package controllers
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -45,6 +46,9 @@ type libraryElementType int
 const (
 	conditionLibraryPanelSynchronized                    = "LibraryPanelSynchronized"
 	libraryElementTypePanel           libraryElementType = 1
+
+	// Grafana reports this UID for library panels that are not placed in a folder
+	libraryPanelRootFolderUID = "general"
 
 	LogMsgInvalidPanelSpec       = "invalid Library Panel spec"
 	LogMsgResolvingPanelContents = "error resolving library panel contents"
@@ -230,7 +234,9 @@ func (r *GrafanaLibraryPanelReconciler) reconcileWithInstance(ctx context.Contex
 	}
 
 	// handle content caching
-	if content.HasChanged(cr, hash) {
+	folderChanged := cmp.Or(resp.Payload.Result.FolderUID, libraryPanelRootFolderUID) != cmp.Or(folderUID, libraryPanelRootFolderUID)
+
+	if content.HasChanged(cr, hash) || folderChanged {
 		_, err = gClient.LibraryElements.UpdateLibraryElement(uid, &models.PatchLibraryElementCommand{ //nolint:errcheck
 			FolderUID: folderUID,
 			Kind:      int64(libraryElementTypePanel),
