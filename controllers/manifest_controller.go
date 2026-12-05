@@ -99,7 +99,7 @@ func (r *GrafanaManifestReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		setInvalidSpec(&cr.Status.Conditions, cr.Generation, conditionReasonInvalidPatch, err.Error())
 		meta.RemoveStatusCondition(&cr.Status.Conditions, conditionManifestSynchronized)
 
-		log.Error(ErrCyclicFolder, LogMsgParsingPatches)
+		log.Error(err, LogMsgParsingPatches)
 
 		return ctrl.Result{}, fmt.Errorf("%s: %w", LogMsgParsingPatches, err)
 	}
@@ -111,7 +111,7 @@ func (r *GrafanaManifestReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 			setInvalidSpec(&cr.Status.Conditions, cr.Generation, conditionReasonInvalidPatch, err.Error())
 			meta.RemoveStatusCondition(&cr.Status.Conditions, conditionManifestSynchronized)
 
-			log.Error(ErrCyclicFolder, LogMsgResolvingPatchEnv)
+			log.Error(err, LogMsgResolvingPatchEnv)
 
 			return ctrl.Result{}, fmt.Errorf("%s: %w", LogMsgResolvingPatchEnv, err)
 		}

@@ -146,7 +146,7 @@ func (r *GrafanaServiceAccountReconciler) Reconcile(ctx context.Context, req ctr
 	grafana, err := r.lookupGrafana(ctx, cr)
 	if errors.Is(err, errGrafanaNotReady) {
 		setNoMatchingInstancesCondition(&cr.Status.Conditions, cr.Generation, err)
-		meta.RemoveStatusCondition(&cr.Status.Conditions, conditionContactPointSynchronized)
+		meta.RemoveStatusCondition(&cr.Status.Conditions, conditionServiceAccountSynchronized)
 		log.Info(LogMsgNoMatchingInstances, "reason", err.Error())
 
 		return ctrl.Result{RequeueAfter: r.Cfg.requeueAfter(cr.Spec.ResyncPeriod)}, nil
@@ -154,7 +154,7 @@ func (r *GrafanaServiceAccountReconciler) Reconcile(ctx context.Context, req ctr
 
 	if err != nil {
 		setNoMatchingInstancesCondition(&cr.Status.Conditions, cr.Generation, err)
-		meta.RemoveStatusCondition(&cr.Status.Conditions, conditionContactPointSynchronized)
+		meta.RemoveStatusCondition(&cr.Status.Conditions, conditionServiceAccountSynchronized)
 		log.Error(err, LogMsgGettingInstances)
 
 		return ctrl.Result{}, fmt.Errorf("%s: %w", LogMsgGettingInstances, err)
@@ -162,7 +162,7 @@ func (r *GrafanaServiceAccountReconciler) Reconcile(ctx context.Context, req ctr
 
 	if grafana == nil {
 		setNoMatchingInstancesCondition(&cr.Status.Conditions, cr.Generation, err)
-		meta.RemoveStatusCondition(&cr.Status.Conditions, conditionContactPointSynchronized)
+		meta.RemoveStatusCondition(&cr.Status.Conditions, conditionServiceAccountSynchronized)
 		log.Info(LogMsgNoMatchingInstances)
 
 		return ctrl.Result{RequeueAfter: r.Cfg.requeueAfter(cr.Spec.ResyncPeriod)}, nil
