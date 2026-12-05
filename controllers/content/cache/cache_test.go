@@ -1,7 +1,6 @@
 package cache
 
 import (
-	"encoding/json"
 	"testing"
 	"time"
 
@@ -98,19 +97,13 @@ func TestSetContentCache(t *testing.T) {
 	url1 := "http://localhost:8080/1.json"
 	url2 := "http://localhost:8080/2.json"
 
-	data1 := map[string]any{"title": "Test1"}
-	data2 := map[string]any{"title": "Test2"}
+	data1 := []byte(`{"title": "Test1"}`)
+	data2 := []byte(`{"title": "Test2"}`)
 
-	j1, err := json.Marshal(data1)
+	gz1, err := Gzip(data1)
 	require.NoError(t, err)
 
-	j2, err := json.Marshal(data2)
-	require.NoError(t, err)
-
-	gz1, err := Gzip(j1)
-	require.NoError(t, err)
-
-	gz2, err := Gzip(j2)
+	gz2, err := Gzip(data2)
 	require.NoError(t, err)
 
 	now := metav1.NewTime(time.Now())
@@ -119,7 +112,7 @@ func TestSetContentCache(t *testing.T) {
 	tests := []struct {
 		name            string
 		url             string
-		data            map[string]any
+		data            []byte
 		contentDuration time.Duration
 		status          v1beta1.GrafanaContentStatus
 		want            v1beta1.GrafanaContentStatus
@@ -269,16 +262,12 @@ func TestSetAndGetContent(t *testing.T) {
 
 	url := "http://localhost:8080/1.json"
 
-	data := map[string]any{"title": "Test1"}
+	data := []byte(`{"title": "${DS_PROMETHEUS}"}`)
 
-	j, err := json.Marshal(data)
+	err := setContentCache(status, url, data, 24*time.Hour)
 	require.NoError(t, err)
 
-	err = setContentCache(status, url, data, 24*time.Hour)
-	require.NoError(t, err)
-
-	want := j
 	got := getContentCache(status, url, -1)
 
-	assert.Equal(t, want, got)
+	assert.Equal(t, data, got)
 }

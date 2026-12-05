@@ -1,14 +1,20 @@
 package content
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/signal"
+	"sync/atomic"
 	"syscall"
 	"testing"
 
 	"github.com/grafana/grafana-operator/v5/api/v1beta1"
+	"github.com/grafana/grafana-operator/v5/controllers/content/cache"
 	"github.com/grafana/grafana-operator/v5/pkg/tk8s"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -277,4 +283,165 @@ func TestGetContentModelVariablesAffectHash(t *testing.T) {
 
 	current := asMap(t, templatingVar(t, model, "datasource")["current"])
 	assert.Equal(t, "prometheus-uid", current["value"])
+}
+
+func TestResolveCachedContentFollowsSpec(t *testing.T) {
+	const remoteContent = `{
+		"title": "remote",
+		"panels": [{"datasource": "${DS_PROMETHEUS}"}],
+		"templating": {"list": [
+			{"name": "env", "current": {"text": "upstream", "value": "upstream"}}
+		]}
+	}`
+
+	// serveContent returns the url of a server that serves body and a counter of the requests it got.
+	serveContent := func(t *testing.T, body string) (string, *atomic.Int32) {
+		t.Helper()
+
+		requests := &atomic.Int32{}
+
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			requests.Add(1)
+			fmt.Fprint(w, body)
+		}))
+		t.Cleanup(ts.Close)
+
+		return ts.URL, requests
+	}
+
+	datasourceMapping := func(name string) []v1beta1.GrafanaContentDatasource {
+		return []v1beta1.GrafanaContentDatasource{{InputName: "DS_PROMETHEUS", DatasourceName: name}}
+	}
+
+	panelDatasource := func(t *testing.T, model map[string]any) any {
+		t.Helper()
+
+		return asMap(t, asSlice(t, model["panels"])[0])["datasource"]
+	}
+
+	// resolveAndCache mimics a successful reconcile: the content is resolved and then cached in status.
+	resolveAndCache := func(t *testing.T, cr v1beta1.GrafanaContentResource) (map[string]any, string) {
+		t.Helper()
+
+		resolver := NewResolver(cr, nil)
+
+		model, hash, err := resolver.Resolve(t.Context())
+		require.NoError(t, err)
+		require.NoError(t, resolver.UpdateCache())
+
+		return model, hash
+	}
+
+	resources := map[string]func(url string) v1beta1.GrafanaContentResource{
+		"dashboard": func(url string) v1beta1.GrafanaContentResource {
+			return &v1beta1.GrafanaDashboard{
+				Spec: v1beta1.GrafanaDashboardSpec{GrafanaContentSpec: v1beta1.GrafanaContentSpec{URL: url}},
+			}
+		},
+		"library panel": func(url string) v1beta1.GrafanaContentResource {
+			return &v1beta1.GrafanaLibraryPanel{
+				Spec: v1beta1.GrafanaLibraryPanelSpec{GrafanaContentSpec: v1beta1.GrafanaContentSpec{URL: url}},
+			}
+		},
+	}
+
+	for name, newResource := range resources {
+		t.Run(name+": changed datasource mapping applies to cached content", func(t *testing.T) {
+			url, requests := serveContent(t, remoteContent)
+			cr := newResource(url)
+			spec := cr.GrafanaContentSpec()
+
+			spec.Datasources = datasourceMapping("prometheus-a")
+			model, hashA := resolveAndCache(t, cr)
+			assert.Equal(t, "prometheus-a", panelDatasource(t, model))
+
+			cached, err := cache.Gunzip(cr.GrafanaContentStatus().ContentCache)
+			require.NoError(t, err)
+			assert.True(t, bytes.Equal([]byte(remoteContent), cached), "the cache should hold the content exactly as fetched")
+
+			spec.Datasources = datasourceMapping("prometheus-b")
+			model, hashB := resolveAndCache(t, cr)
+			assert.Equal(t, "prometheus-b", panelDatasource(t, model))
+			assert.NotEqual(t, hashA, hashB, "a changed mapping should change the content hash")
+
+			spec.Datasources = nil
+			model, _ = resolveAndCache(t, cr)
+			assert.Equal(t, "${DS_PROMETHEUS}", panelDatasource(t, model))
+
+			assert.EqualValues(t, 1, requests.Load(), "content should be served from the cache after the first fetch")
+		})
+	}
+
+	t.Run("hash is the same for fetched and cached content", func(t *testing.T) {
+		url, requests := serveContent(t, remoteContent)
+		cr := resources["dashboard"](url)
+		cr.GrafanaContentSpec().Datasources = datasourceMapping("prometheus-a")
+
+		_, fetchedHash := resolveAndCache(t, cr)
+		_, cachedHash := resolveAndCache(t, cr)
+
+		assert.Equal(t, fetchedHash, cachedHash)
+		assert.EqualValues(t, 1, requests.Load())
+	})
+
+	t.Run("invalid remote content is not cached", func(t *testing.T) {
+		url, _ := serveContent(t, `not json`)
+		cr := resources["dashboard"](url)
+		resolver := NewResolver(cr, nil)
+
+		_, _, err := resolver.Resolve(t.Context())
+		require.Error(t, err)
+		require.NoError(t, resolver.UpdateCache())
+
+		assert.Empty(t, cr.GrafanaContentStatus().ContentCache)
+	})
+
+	t.Run("removed variable override is dropped from cached content", func(t *testing.T) {
+		url, _ := serveContent(t, remoteContent)
+		cr := &v1beta1.GrafanaDashboard{
+			Spec: v1beta1.GrafanaDashboardSpec{
+				GrafanaContentSpec: v1beta1.GrafanaContentSpec{URL: url},
+				Variables:          []v1beta1.GrafanaContentVariable{{Name: "env", Value: "prod"}},
+			},
+		}
+
+		model, _ := resolveAndCache(t, cr)
+		assert.Equal(t, "prod", asMap(t, templatingVar(t, model, "env")["current"])["value"])
+
+		cr.Spec.Variables = nil
+		model, _ = resolveAndCache(t, cr)
+		assert.Equal(t, "upstream", asMap(t, templatingVar(t, model, "env")["current"])["value"])
+	})
+
+	t.Run("content from inline json is not cached", func(t *testing.T) {
+		cr := &v1beta1.GrafanaDashboard{
+			Spec: v1beta1.GrafanaDashboardSpec{GrafanaContentSpec: v1beta1.GrafanaContentSpec{JSON: remoteContent}},
+		}
+
+		resolveAndCache(t, cr)
+
+		assert.Empty(t, cr.Status.ContentCache)
+	})
+
+	t.Run("cache written before datasource substitution was deferred keeps its substitutions", func(t *testing.T) {
+		url, requests := serveContent(t, remoteContent)
+		cr := &v1beta1.GrafanaDashboard{
+			Spec: v1beta1.GrafanaDashboardSpec{GrafanaContentSpec: v1beta1.GrafanaContentSpec{
+				URL:         url,
+				Datasources: datasourceMapping("prometheus-b"),
+			}},
+		}
+
+		legacy, err := cache.Gzip([]byte(`{"panels": [{"datasource": "prometheus-a"}]}`))
+		require.NoError(t, err)
+
+		cr.Status.ContentCache = legacy
+		cr.Status.ContentURL = url
+		cr.Status.ContentTimestamp = metav1.Now()
+
+		model, _ := resolveAndCache(t, cr)
+
+		assert.Equal(t, "prometheus-a", panelDatasource(t, model))
+		assert.Zero(t, requests.Load())
+	})
 }
