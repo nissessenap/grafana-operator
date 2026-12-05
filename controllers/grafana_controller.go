@@ -99,6 +99,8 @@ func (r *GrafanaReconciler) reconcile(ctx context.Context, req ctrl.Request) (ct
 	err := r.Get(ctx, req.NamespacedName, cr)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
+			metrics.DeleteInstanceSeries(req.Namespace, req.Name)
+
 			return ctrl.Result{}, nil
 		}
 

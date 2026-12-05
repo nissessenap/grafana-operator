@@ -19,6 +19,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -40,6 +41,7 @@ const (
 	initialSyncDelay    = 10 * time.Second
 	RequeueDelay        = 10 * time.Second
 	DefaultReSyncPeriod = 10 * time.Minute
+	resyncJitterFactor  = 0.1
 
 	// condition types
 	conditionNoMatchingInstance             = "NoMatchingInstance"
@@ -85,7 +87,13 @@ type Config struct {
 	ResyncPeriod time.Duration
 }
 
+// requeueAfter returns the resync period with up to 10% added, so resources
+// reconciled together do not stay in lockstep on every following resync.
 func (c *Config) requeueAfter(d *metav1.Duration) time.Duration {
+	return wait.Jitter(c.resyncPeriod(d), resyncJitterFactor)
+}
+
+func (c *Config) resyncPeriod(d *metav1.Duration) time.Duration {
 	// duration on CRs take precedence over global config.
 	if d != nil {
 		return d.Duration
