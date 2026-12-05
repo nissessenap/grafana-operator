@@ -77,7 +77,7 @@ func FetchFromURL(ctx context.Context, cr v1beta1.GrafanaContentResource, cl cli
 
 	response, err := httpClient.RoundTrip(request)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("fetching content from url: %w", err)
 	}
 	defer response.Body.Close()
 
@@ -87,7 +87,7 @@ func FetchFromURL(ctx context.Context, cr v1beta1.GrafanaContentResource, cl cli
 
 	content, err := io.ReadAll(response.Body)
 	if err != nil {
-		return []byte{}, err
+		return []byte{}, fmt.Errorf("fetching content from url: %w", err)
 	}
 
 	return content, nil
