@@ -108,7 +108,7 @@ It's easier to just manage this configuration outside of the operator.
 | logging.encoder | string | `"console"` | Log encoding ("console", "json") |
 | logging.level | string | `"info"` | Configure the verbosity of logging ("debug", "error", "info") |
 | logging.time | string | `"rfc3339"` | Time encoding ("epoch", "iso8601", "millis", "nano", "rfc3339", "rfc3339nano") |
-| maxConcurrentReconciles | int | `1` | Maximum number of concurrent reconciles per Custom Resource. |
+| maxConcurrentReconciles | int | `4` | Maximum number of concurrent reconciles per controller. Applies to every controller, each one gets its own pool of workers. |
 | metricsService.annotations | object | `{}` | annotations on the metrics service |
 | metricsService.ipFamilyPolicy | string | `""` | IP family policy to use, e.g., SingleStack, PreferDualStack, or RequireDualStack |
 | metricsService.metricsPort | int | `9090` | metrics service port |
