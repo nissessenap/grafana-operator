@@ -265,7 +265,7 @@ func (r *GrafanaServiceAccountReconciler) lookupGrafana(
 
 	// Check if Grafana instance is ready
 	if grafana.Status.Stage != v1beta1.OperatorStageComplete || grafana.Status.StageStatus != v1beta1.OperatorStageResultSuccess {
-		return nil, fmt.Errorf("Grafana instance %q is not ready (stage: %q, status: %q)", cr.Spec.InstanceName, grafana.Status.Stage, grafana.Status.StageStatus) //nolint:staticcheck
+		return nil, fmt.Errorf("%w: %q (stage: %q, status: %q)", ErrInstancesNotReady, cr.Spec.InstanceName, grafana.Status.Stage, grafana.Status.StageStatus)
 	}
 
 	return &grafana, nil

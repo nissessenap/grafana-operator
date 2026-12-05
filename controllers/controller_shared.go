@@ -50,11 +50,12 @@ const (
 	conditionSuspended                      = "Suspended"
 
 	// condition reasons
-	conditionReasonApplySuccessful = "ApplySuccessful"
-	conditionReasonApplyFailed     = "ApplyFailed"
-	conditionReasonApplySuspended  = "ApplySuspended"
-	conditionReasonEmptyAPIReply   = "EmptyAPIReply"
-	conditionReasonInvalidPatch    = "InvalidPatch"
+	conditionReasonApplySuccessful   = "ApplySuccessful"
+	conditionReasonApplyFailed       = "ApplyFailed"
+	conditionReasonApplySuspended    = "ApplySuspended"
+	conditionReasonEmptyAPIReply     = "EmptyAPIReply"
+	conditionReasonInstancesNotReady = "InstancesNotReady"
+	conditionReasonInvalidPatch      = "InvalidPatch"
 
 	// Finalizer
 	grafanaFinalizer = "operator.grafana.com/finalizer"
@@ -74,7 +75,10 @@ const (
 	FmtStrApplyErrors = "%v"
 )
 
-var ErrNoMatchingInstances = errors.New("no matching instances")
+var (
+	ErrNoMatchingInstances = errors.New("no matching instances")
+	ErrInstancesNotReady   = errors.New("matching Grafana instances not ready")
+)
 
 type GrafanaCommonReconciler interface {
 	Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error
@@ -104,16 +108,56 @@ func defaultRateLimiter() workqueue.TypedRateLimiter[reconcile.Request] {
 	return workqueue.NewTypedItemExponentialFailureRateLimiter[reconcile.Request](RequeueDelay, 120*time.Second)
 }
 
-// Only matching instances in the scope of the resource are returned
+// Only matching and ready instances in the scope of the resource are returned
 // Resources with allowCrossNamespaceImport expands the scope to the entire cluster
+// Fails with ErrInstancesNotReady when instances match, but none of them are ready
 // Intended to be used in reconciler functions
 func GetScopedMatchingInstances(ctx context.Context, cl client.Client, cr v1beta1.CommonResource) ([]v1beta1.Grafana, error) {
 	log := logf.FromContext(ctx)
+
+	ready, unready, err := listScopedMatchingInstances(ctx, cl, cr)
+	if err != nil {
+		return []v1beta1.Grafana{}, err
+	}
+
+	if len(unready) > 0 {
+		log.Info("Grafana instances not ready, excluded from matching", "instances", unready)
+	}
+
+	if len(ready) == 0 {
+		if len(unready) > 0 {
+			return []v1beta1.Grafana{}, fmt.Errorf("%w: %v", ErrInstancesNotReady, unready)
+		}
+
+		log.Info("None of the available Grafana instances matched the selector, skipping reconciliation", "AllowCrossNamespaceImport", cr.AllowCrossNamespace())
+	}
+
+	return ready, nil
+}
+
+// Same scope as GetScopedMatchingInstances
+// Fails with ErrInstancesNotReady when any matching instance is not ready, as it cannot be cleaned up yet
+// Intended to be used in finalizers
+func getScopedMatchingInstancesForFinalize(ctx context.Context, cl client.Client, cr v1beta1.CommonResource) ([]v1beta1.Grafana, error) {
+	ready, unready, err := listScopedMatchingInstances(ctx, cl, cr)
+	if err != nil {
+		return []v1beta1.Grafana{}, err
+	}
+
+	if len(unready) > 0 {
+		return []v1beta1.Grafana{}, fmt.Errorf("%w: %v", ErrInstancesNotReady, unready)
+	}
+
+	return ready, nil
+}
+
+// Splits matching instances in the scope of the resource into ready instances and the names of unready ones
+func listScopedMatchingInstances(ctx context.Context, cl client.Client, cr v1beta1.CommonResource) (ready []v1beta1.Grafana, unready []string, err error) {
 	instanceSelector := cr.MatchLabels()
 
 	// Should never happen, sanity check
 	if instanceSelector == nil {
-		return []v1beta1.Grafana{}, nil
+		return nil, nil, nil
 	}
 
 	opts := []client.ListOption{
@@ -128,18 +172,12 @@ func GetScopedMatchingInstances(ctx context.Context, cl client.Client, cr v1beta
 
 	var list v1beta1.GrafanaList
 
-	err := cl.List(ctx, &list, opts...)
+	err = cl.List(ctx, &list, opts...)
 	if err != nil {
-		return []v1beta1.Grafana{}, err
+		return nil, nil, err
 	}
 
-	if len(list.Items) == 0 {
-		return []v1beta1.Grafana{}, nil
-	}
-
-	selectedList := make([]v1beta1.Grafana, 0, len(list.Items))
-
-	var unreadyInstances []string
+	ready = make([]v1beta1.Grafana, 0, len(list.Items))
 
 	for _, instance := range list.Items {
 		// Matches all instances when MatchExpressions is undefined
@@ -151,22 +189,14 @@ func GetScopedMatchingInstances(ctx context.Context, cl client.Client, cr v1beta
 		// admin url is required to interact with Grafana
 		// the instance or route might not yet be ready
 		if instance.Status.Stage != v1beta1.OperatorStageComplete || instance.Status.StageStatus != v1beta1.OperatorStageResultSuccess {
-			unreadyInstances = append(unreadyInstances, instance.Name)
+			unready = append(unready, instance.Name)
 			continue
 		}
 
-		selectedList = append(selectedList, instance)
+		ready = append(ready, instance)
 	}
 
-	if len(unreadyInstances) > 0 {
-		log.Info("Grafana instances not ready, excluded from matching", "instances", unreadyInstances)
-	}
-
-	if len(selectedList) == 0 {
-		log.Info("None of the available Grafana instances matched the selector, skipping reconciliation", "AllowCrossNamespaceImport", cr.AllowCrossNamespace())
-	}
-
-	return selectedList, nil
+	return ready, unready, nil
 }
 
 // getFolderUID returns the folderUID from an existing GrafanaFolder CR within the same namespace
@@ -303,10 +333,15 @@ func ReconcilePlugins(ctx context.Context, cl client.Client, scheme *runtime.Sch
 // Correctly determine cause of no matching instance from error
 func setNoMatchingInstancesCondition(conditions *[]metav1.Condition, generation int64, err error) {
 	var reason, message string
-	if err != nil {
+
+	switch {
+	case errors.Is(err, ErrInstancesNotReady):
+		reason = conditionReasonInstancesNotReady
+		message = err.Error()
+	case err != nil:
 		reason = "ErrFetchingInstances"
 		message = fmt.Sprintf("error occurred during fetching of instances: %s", err.Error())
-	} else {
+	default:
 		reason = conditionReasonEmptyAPIReply
 		message = "None of the available Grafana instances matched the selector, skipping reconciliation"
 	}
@@ -634,14 +669,19 @@ func UpdateStatus(ctx context.Context, cl client.Client, cr statusResource) {
 		log.Error(err, "updating status")
 	}
 
-	if meta.IsStatusConditionTrue(cr.CommonStatus().Conditions, conditionNoMatchingInstance) {
-		if err := removeFinalizer(ctx, cl, cr); err != nil {
-			log.Error(err, LogMsgRemoveFinalizer)
-		}
-	} else {
+	noMatch := meta.FindStatusCondition(cr.CommonStatus().Conditions, conditionNoMatchingInstance)
+
+	switch {
+	case noMatch == nil || noMatch.Status != metav1.ConditionTrue:
 		if err := addFinalizer(ctx, cl, cr); err != nil {
 			log.Error(err, "failed to set finalizer")
 		}
+	case noMatch.Reason == conditionReasonEmptyAPIReply:
+		if err := removeFinalizer(ctx, cl, cr); err != nil {
+			log.Error(err, LogMsgRemoveFinalizer)
+		}
+	default:
+		// Instances that could not be listed or are not ready might still hold the resource, the finalizer is left as is
 	}
 }
 
