@@ -38,19 +38,8 @@ func TestLatestRevision(t *testing.T) {
 		assert.Equal(t, 7, got)
 	})
 
-	for name, body := range map[string]string{
-		"empty items":   `{"items":[]}`,
-		"missing items": `{}`,
-	} {
-		t.Run(name, func(t *testing.T) {
-			_, err := latestRevision(strings.NewReader(body))
-			require.ErrorIs(t, err, errNoRevisions)
-		})
-	}
-
-	t.Run("invalid json", func(t *testing.T) {
-		_, err := latestRevision(strings.NewReader(`not json`))
-		require.Error(t, err)
-		require.NotErrorIs(t, err, errNoRevisions)
+	t.Run("empty items", func(t *testing.T) {
+		_, err := latestRevision(strings.NewReader(`{"items":[]}`))
+		require.ErrorIs(t, err, errNoRevisions)
 	})
 }

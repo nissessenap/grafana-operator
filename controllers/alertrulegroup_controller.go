@@ -50,7 +50,7 @@ const (
 	LogMsgConvertingToAPIModel   = "failed to convert GrafanaAlertRuleGroup to Grafana model"
 )
 
-var ErrEmptyFolderUID = errors.New("empty folder uid")
+var errEmptyFolderUID = errors.New("empty folder uid")
 
 // GrafanaAlertRuleGroupReconciler reconciles a GrafanaAlertRuleGroup object
 type GrafanaAlertRuleGroupReconciler struct {
@@ -134,9 +134,9 @@ func (r *GrafanaAlertRuleGroupReconciler) Reconcile(ctx context.Context, req ctr
 	if folderUID == "" {
 		setInvalidSpec(&cr.Status.Conditions, cr.Generation, conditionReasonMissingFolderReference, LogMsgMissingFolderReference)
 		meta.RemoveStatusCondition(&cr.Status.Conditions, conditionAlertGroupSynchronized)
-		log.Error(ErrEmptyFolderUID, LogMsgMissingFolderReference)
+		log.Error(errEmptyFolderUID, LogMsgMissingFolderReference)
 
-		return ctrl.Result{}, fmt.Errorf("%s: %w", LogMsgMissingFolderReference, ErrEmptyFolderUID)
+		return ctrl.Result{}, fmt.Errorf("%s: %w", LogMsgMissingFolderReference, errEmptyFolderUID)
 	}
 
 	var disableProvenance *string
