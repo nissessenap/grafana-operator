@@ -211,7 +211,7 @@ func (r *GenericReconciler[T, PT]) finalize(ctx context.Context, cr PT) error {
 
 	uid := cr.GetUID()
 
-	instances, err := GetScopedMatchingInstances(ctx, r.Client, cr)
+	instances, err := getScopedMatchingInstancesForFinalize(ctx, r.Client, cr)
 	if err != nil {
 		log.Error(err, LogMsgGettingInstances)
 		return fmt.Errorf("%s: %w", LogMsgGettingInstances, err)
