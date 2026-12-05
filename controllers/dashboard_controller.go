@@ -305,7 +305,7 @@ func (r *GrafanaDashboardReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		cr.Status.PublicSharingPath = fmt.Sprintf("/public-dashboards/%s", dto.AccessToken)
 	}
 
-	if err := resolver.UpdateCache(dashboardModel); err != nil {
+	if err := resolver.UpdateCache(); err != nil {
 		log.Error(err, LogMsgUpdateCache)
 	}
 

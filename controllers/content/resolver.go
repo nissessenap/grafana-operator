@@ -24,6 +24,8 @@ type Resolver struct {
 	Client          client.Client
 	resource        v1beta1.GrafanaContentResource
 	disabledSources []SourceType
+	// fetched is the content as returned by its source, before any spec dependent processing
+	fetched []byte
 }
 
 type Option func(r *Resolver)
@@ -57,6 +59,8 @@ func (h *Resolver) Resolve(ctx context.Context) (map[string]any, string, error) 
 	if err != nil {
 		return nil, "", fmt.Errorf("failed to extract model: %w", err)
 	}
+
+	h.fetched = j
 
 	return model, hash, nil
 }
@@ -331,7 +335,13 @@ func (h *Resolver) getContentModel(contentJSON []byte) (map[string]any, string, 
 	return contentModel, fmt.Sprintf("%x", hash.Sum(nil)), nil
 }
 
-func (h *Resolver) UpdateCache(model map[string]any) error {
+// UpdateCache stores the content fetched by the last successful Resolve. The content is cached as
+// fetched, so datasources and variables from the spec are applied again whenever the cache is read.
+func (h *Resolver) UpdateCache() error {
+	if len(h.fetched) == 0 {
+		return nil
+	}
+
 	// GetSourceTypes needs to be of length 1 for this function to even be called
 	sourceType := GetSourceTypes(h.resource)[0]
 
@@ -340,5 +350,5 @@ func (h *Resolver) UpdateCache(model map[string]any) error {
 		return nil
 	}
 
-	return cache.SetContentCache(h.resource, model)
+	return cache.SetContentCache(h.resource, h.fetched)
 }
