@@ -389,6 +389,10 @@ func (r *GrafanaAlertRuleGroupReconciler) finalize(ctx context.Context, cr *v1be
 
 	folderUID, err := getFolderUID(ctx, r.Client, cr)
 	if err != nil {
+		if !apierrors.IsNotFound(err) {
+			return fmt.Errorf("%s: %w", LogMsgResolvingFolderUID, err)
+		}
+
 		log.V(1).Info("Skipping Grafana finalize as folder no longer exists")
 
 		isCleanupInGrafanaRequired = false
