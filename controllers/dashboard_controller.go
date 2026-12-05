@@ -647,16 +647,7 @@ func (r *GrafanaDashboardReconciler) getRemoteDashboard(gClient *genapi.GrafanaH
 		return "", nil, err
 	}
 
-	dash, err = gClient.Dashboards.GetDashboardByUID(remoteUID)
-	if err != nil {
-		if IsNotErrorType[*dashboards.GetDashboardByUIDNotFound](err) {
-			return "", nil, err
-		}
-
-		return "", nil, nil
-	}
-
-	return remoteUID, dash, nil
+	return r.getRemoteDashboard(gClient, remoteUID, title, folderUID, false)
 }
 
 func (r *GrafanaDashboardReconciler) Exists(gClient *genapi.GrafanaHTTPAPI, uid, title, folderUID string) (string, error) {

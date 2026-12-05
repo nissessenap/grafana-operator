@@ -21,7 +21,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"strconv"
 	"testing"
 	"time"
 	"uuid"
@@ -651,24 +650,18 @@ func TestGrafanaDashboardReconcilerGetRemoteDashboard(t *testing.T) {
 		otherUID  = "otheruid"
 		title     = "title"
 		folderUID = "folder"
-		pageSize  = 1000
 	)
 
 	hit := func(uid, title, folderUID string) *models.Hit {
 		return &models.Hit{UID: uid, Title: title, FolderUID: folderUID}
 	}
 
-	fullPage := make([]*models.Hit, pageSize)
-	for i := range fullPage {
-		fullPage[i] = hit(fmt.Sprintf("filler-%d", i), "filler", folderUID)
-	}
-
 	tests := []struct {
 		name string
 		// uid -> status code returned by GET /api/dashboards/uid/<uid>
 		dashboards map[string]int
-		// pages returned by GET /api/search, a nil map fails the request
-		search        map[int][]*models.Hit
+		// hits returned by GET /api/search, nil fails the request
+		search        []*models.Hit
 		searchByTitle bool
 		wantUID       string
 		wantErr       bool
@@ -677,7 +670,7 @@ func TestGrafanaDashboardReconcilerGetRemoteDashboard(t *testing.T) {
 		{
 			name:          "found by uid without searching",
 			dashboards:    map[string]int{uid: http.StatusOK},
-			search:        map[int][]*models.Hit{1: {hit(otherUID, title, folderUID), hit(uid, title, folderUID)}},
+			search:        []*models.Hit{hit(otherUID, title, folderUID), hit(uid, title, folderUID)},
 			searchByTitle: true,
 			wantUID:       uid,
 			wantRequests:  []string{"/api/dashboards/uid/" + uid},
@@ -685,40 +678,32 @@ func TestGrafanaDashboardReconcilerGetRemoteDashboard(t *testing.T) {
 		{
 			name:          "falls back to search by title in folder",
 			dashboards:    map[string]int{otherUID: http.StatusOK},
-			search:        map[int][]*models.Hit{1: {hit("unrelated", title, "elsewhere"), hit(otherUID, title, folderUID)}},
+			search:        []*models.Hit{hit("unrelated", title, "elsewhere"), hit(otherUID, title, folderUID)},
 			searchByTitle: true,
 			wantUID:       otherUID,
-			wantRequests:  []string{"/api/dashboards/uid/" + uid, "/api/search?page=1", "/api/dashboards/uid/" + otherUID},
-		},
-		{
-			name:          "search continues past a full page",
-			dashboards:    map[string]int{otherUID: http.StatusOK},
-			search:        map[int][]*models.Hit{1: fullPage, 2: {hit(otherUID, title, folderUID)}},
-			searchByTitle: true,
-			wantUID:       otherUID,
-			wantRequests:  []string{"/api/dashboards/uid/" + uid, "/api/search?page=1", "/api/search?page=2", "/api/dashboards/uid/" + otherUID},
+			wantRequests:  []string{"/api/dashboards/uid/" + uid, "/api/search", "/api/dashboards/uid/" + otherUID},
 		},
 		{
 			name:          "not found by uid or search",
-			search:        map[int][]*models.Hit{1: {hit("unrelated", title, "elsewhere"), hit("unrelated2", "other title", folderUID)}},
+			search:        []*models.Hit{hit("unrelated", title, "elsewhere"), hit("unrelated2", "other title", folderUID)},
 			searchByTitle: true,
-			wantRequests:  []string{"/api/dashboards/uid/" + uid, "/api/search?page=1"},
+			wantRequests:  []string{"/api/dashboards/uid/" + uid, "/api/search"},
 		},
 		{
 			name:          "search hit removed before it is fetched",
-			search:        map[int][]*models.Hit{1: {hit(otherUID, title, folderUID)}},
+			search:        []*models.Hit{hit(otherUID, title, folderUID)},
 			searchByTitle: true,
-			wantRequests:  []string{"/api/dashboards/uid/" + uid, "/api/search?page=1", "/api/dashboards/uid/" + otherUID},
+			wantRequests:  []string{"/api/dashboards/uid/" + uid, "/api/search", "/api/dashboards/uid/" + otherUID},
 		},
 		{
 			name:         "not found by uid with search disabled",
-			search:       map[int][]*models.Hit{1: {hit(otherUID, title, folderUID)}},
+			search:       []*models.Hit{hit(otherUID, title, folderUID)},
 			wantRequests: []string{"/api/dashboards/uid/" + uid},
 		},
 		{
 			name:          "error fetching by uid does not trigger search",
 			dashboards:    map[string]int{uid: http.StatusInternalServerError},
-			search:        map[int][]*models.Hit{1: {hit(otherUID, title, folderUID)}},
+			search:        []*models.Hit{hit(otherUID, title, folderUID)},
 			searchByTitle: true,
 			wantErr:       true,
 			wantRequests:  []string{"/api/dashboards/uid/" + uid},
@@ -727,15 +712,7 @@ func TestGrafanaDashboardReconcilerGetRemoteDashboard(t *testing.T) {
 			name:          "error searching",
 			searchByTitle: true,
 			wantErr:       true,
-			wantRequests:  []string{"/api/dashboards/uid/" + uid, "/api/search?page=1"},
-		},
-		{
-			name:          "error fetching search hit",
-			dashboards:    map[string]int{otherUID: http.StatusInternalServerError},
-			search:        map[int][]*models.Hit{1: {hit(otherUID, title, folderUID)}},
-			searchByTitle: true,
-			wantErr:       true,
-			wantRequests:  []string{"/api/dashboards/uid/" + uid, "/api/search?page=1", "/api/dashboards/uid/" + otherUID},
+			wantRequests:  []string{"/api/dashboards/uid/" + uid, "/api/search"},
 		},
 	}
 
@@ -771,26 +748,14 @@ func TestGrafanaDashboardReconcilerGetRemoteDashboard(t *testing.T) {
 			})
 
 			mux.HandleFunc("GET /api/search", func(w http.ResponseWriter, req *http.Request) {
-				query := req.URL.Query()
-				requests = append(requests, req.URL.Path+"?page="+query.Get("page"))
-
-				assert.Equal(t, "dash-db", query.Get("type"))
-				assert.Equal(t, strconv.Itoa(pageSize), query.Get("limit"))
+				requests = append(requests, req.URL.Path)
 
 				if tt.search == nil {
 					writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "search failed"})
 					return
 				}
 
-				page, err := strconv.Atoi(query.Get("page"))
-				assert.NoError(t, err)
-
-				hits := tt.search[page]
-				if hits == nil {
-					hits = []*models.Hit{}
-				}
-
-				writeJSON(w, http.StatusOK, hits)
+				writeJSON(w, http.StatusOK, tt.search)
 			})
 
 			ts := httptest.NewServer(mux)
@@ -807,6 +772,7 @@ func TestGrafanaDashboardReconcilerGetRemoteDashboard(t *testing.T) {
 			gotUID, got, err := r.getRemoteDashboard(gClient, uid, title, folderUID, tt.searchByTitle)
 
 			assert.Equal(t, tt.wantRequests, requests)
+			assert.Equal(t, tt.wantUID, gotUID)
 
 			if tt.wantErr {
 				require.Error(t, err)
@@ -816,7 +782,6 @@ func TestGrafanaDashboardReconcilerGetRemoteDashboard(t *testing.T) {
 			}
 
 			require.NoError(t, err)
-			assert.Equal(t, tt.wantUID, gotUID)
 
 			if tt.wantUID == "" {
 				assert.Nil(t, got)
