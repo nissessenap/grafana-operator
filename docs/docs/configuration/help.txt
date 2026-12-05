@@ -33,8 +33,9 @@ Flags:
                                   is only one active controller manager
                                   ($ENABLE_LEADER_ELECTION).
       --max-concurrent-reconciles=1
-                                  Maximum number of concurrent reconciles for
-                                  dashboard, datasource, folder controllers
+                                  Maximum number of concurrent reconciles per
+                                  controller. Applies to every controller,
+                                  each one gets its own pool of workers
                                   ($MAX_CONCURRENT_RECONCILES).
       --gomemlimit-ratio=0.9      The limit defaults to 90% of either the
                                   CGroup (v2 or v1) with fallback to the System.

@@ -35,6 +35,9 @@ func FetchFromGrafanaCom(ctx context.Context, cr v1beta1.GrafanaContentResource,
 
 	tlsConfig := grafanaclient.DefaultTLSConfiguration
 
+	ctx, cancel := context.WithTimeout(ctx, remoteFetchTimeout)
+	defer cancel()
+
 	if source.Revision == nil {
 		rev, err := getLatestGrafanaComRevision(ctx, cr, tlsConfig)
 		if err != nil {

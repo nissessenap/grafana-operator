@@ -48,6 +48,9 @@ func FetchFromOCI(ctx context.Context, cr v1beta1.GrafanaContentResource, cl cli
 		repo.PlainHTTP = true
 	}
 
+	ctx, cancel := context.WithTimeout(ctx, remoteFetchTimeout)
+	defer cancel()
+
 	var credFunc auth.CredentialFunc
 
 	if o.PullSecretRef != nil {
