@@ -19,8 +19,6 @@ package controllers
 import (
 	"errors"
 	"fmt"
-	"maps"
-	"slices"
 
 	"github.com/grafana/grafana-openapi-client-go/client/dashboards"
 	"github.com/grafana/grafana-operator/v5/api/v1beta1"
@@ -78,10 +76,9 @@ var _ = Describe("Finalizer while the matching Grafana is not ready", Ordered, f
 		grafana = &v1beta1.Grafana{
 			Namespace: "default",
 			Name:      "finalizer-unready",
-			Labels:    maps.Collect(maps.All(selector.MatchLabels)),
+			Labels:    map[string]string{"finalizer-unready": "test", "finalizer-partial": "test"},
 			Spec:      *externalGrafanaCr.Spec.DeepCopy(),
 		}
-		maps.Copy(grafana.Labels, partialSelector.MatchLabels)
 
 		readyGrafana = &v1beta1.Grafana{
 			Namespace: "default",
@@ -250,52 +247,55 @@ var _ = Describe("Finalizer while the matching Grafana is not ready", Ordered, f
 		meta := metav1.ObjectMeta{Namespace: "default", Name: "finalizer-retry"}
 		common := v1beta1.GrafanaCommonSpec{InstanceSelector: selector}
 
-		tests := map[string]func() error{
-			"AlertRuleGroup": func() error {
+		tests := []struct {
+			name     string
+			finalize func() error
+		}{
+			{"AlertRuleGroup", func() error {
 				r := &GrafanaAlertRuleGroupReconciler{Client: cl, Scheme: cl.Scheme()}
 				return r.finalize(testCtx, &v1beta1.GrafanaAlertRuleGroup{ObjectMeta: meta, Spec: v1beta1.GrafanaAlertRuleGroupSpec{GrafanaCommonSpec: common}})
-			},
-			"ContactPoint": func() error {
+			}},
+			{"ContactPoint", func() error {
 				r := &GrafanaContactPointReconciler{Client: cl, Scheme: cl.Scheme()}
 				return r.finalize(testCtx, &v1beta1.GrafanaContactPoint{ObjectMeta: meta, Spec: v1beta1.GrafanaContactPointSpec{GrafanaCommonSpec: common}})
-			},
-			"Dashboard": func() error {
+			}},
+			{"Dashboard", func() error {
 				r := &GrafanaDashboardReconciler{Client: cl, Scheme: cl.Scheme()}
 				return r.finalize(testCtx, &v1beta1.GrafanaDashboard{ObjectMeta: meta, Spec: v1beta1.GrafanaDashboardSpec{GrafanaCommonSpec: common}})
-			},
-			"Datasource": func() error {
+			}},
+			{"Datasource", func() error {
 				r := &GrafanaDatasourceReconciler{Client: cl, Scheme: cl.Scheme()}
 				return r.finalize(testCtx, &v1beta1.GrafanaDatasource{ObjectMeta: meta, Spec: v1beta1.GrafanaDatasourceSpec{GrafanaCommonSpec: common}})
-			},
-			"Folder": func() error {
+			}},
+			{"Folder", func() error {
 				r := &GrafanaFolderReconciler{Client: cl, Scheme: cl.Scheme()}
 				return r.finalize(testCtx, &v1beta1.GrafanaFolder{ObjectMeta: meta, Spec: v1beta1.GrafanaFolderSpec{GrafanaCommonSpec: common}})
-			},
-			"Folder (generic)": func() error {
+			}},
+			{"Folder (generic)", func() error {
 				r := NewGenericFolderReconciler(cl, nil)
 				return r.finalize(testCtx, &v1beta1.GrafanaFolder{ObjectMeta: meta, Spec: v1beta1.GrafanaFolderSpec{GrafanaCommonSpec: common}})
-			},
-			"LibraryPanel": func() error {
+			}},
+			{"LibraryPanel", func() error {
 				r := &GrafanaLibraryPanelReconciler{Client: cl, Scheme: cl.Scheme()}
 				return r.finalize(testCtx, &v1beta1.GrafanaLibraryPanel{ObjectMeta: meta, Spec: v1beta1.GrafanaLibraryPanelSpec{GrafanaCommonSpec: common}})
-			},
-			"Manifest": func() error {
+			}},
+			{"Manifest", func() error {
 				r := &GrafanaManifestReconciler{Client: cl, Scheme: cl.Scheme()}
 				return r.finalize(testCtx, &v1beta1.GrafanaManifest{ObjectMeta: meta, Spec: v1beta1.GrafanaManifestSpec{GrafanaCommonSpec: common}})
-			},
-			"MuteTiming": func() error {
+			}},
+			{"MuteTiming", func() error {
 				r := &GrafanaMuteTimingReconciler{Client: cl, Scheme: cl.Scheme()}
 				return r.finalize(testCtx, &v1beta1.GrafanaMuteTiming{ObjectMeta: meta, Spec: v1beta1.GrafanaMuteTimingSpec{GrafanaCommonSpec: common}})
-			},
-			"NotificationPolicy": func() error {
+			}},
+			{"NotificationPolicy", func() error {
 				r := &GrafanaNotificationPolicyReconciler{Client: cl, Scheme: cl.Scheme()}
 				return r.finalize(testCtx, &v1beta1.GrafanaNotificationPolicy{ObjectMeta: meta, Spec: v1beta1.GrafanaNotificationPolicySpec{GrafanaCommonSpec: common}})
-			},
-			"NotificationTemplate": func() error {
+			}},
+			{"NotificationTemplate", func() error {
 				r := &GrafanaNotificationTemplateReconciler{Client: cl, Scheme: cl.Scheme()}
 				return r.finalize(testCtx, &v1beta1.GrafanaNotificationTemplate{ObjectMeta: meta, Spec: v1beta1.GrafanaNotificationTemplateSpec{GrafanaCommonSpec: common}})
-			},
-			"ServiceAccount": func() error {
+			}},
+			{"ServiceAccount", func() error {
 				r := &GrafanaServiceAccountReconciler{Client: cl, Scheme: cl.Scheme()}
 
 				return r.finalize(testCtx, &v1beta1.GrafanaServiceAccount{
@@ -303,22 +303,33 @@ var _ = Describe("Finalizer while the matching Grafana is not ready", Ordered, f
 					Spec:       v1beta1.GrafanaServiceAccountSpec{InstanceName: grafana.Name},
 					Status:     v1beta1.GrafanaServiceAccountStatus{Account: &v1beta1.GrafanaServiceAccountInfo{}},
 				})
-			},
-			"Silence": func() error {
+			}},
+			{"Silence", func() error {
 				r := &GrafanaSilenceReconciler{Client: cl, Scheme: cl.Scheme()}
 				return r.finalize(testCtx, &v1beta1.GrafanaSilence{ObjectMeta: meta, Spec: v1beta1.GrafanaSilenceSpec{GrafanaCommonSpec: common}})
-			},
+			}},
 		}
 
 		BeforeAll(setUnready)
 		AfterAll(setReady)
 
-		for _, name := range slices.Sorted(maps.Keys(tests)) {
-			It(name, func() {
-				err := tests[name]()
-				require.ErrorIs(t, err, ErrInstancesNotReady)
+		for _, tt := range tests {
+			It(tt.name, func() {
+				require.ErrorIs(t, tt.finalize(), ErrInstancesNotReady)
 			})
 		}
+	})
+
+	It("finalizes a service account when its instance no longer exists", func() {
+		r := &GrafanaServiceAccountReconciler{Client: cl, Scheme: cl.Scheme()}
+
+		err := r.finalize(testCtx, &v1beta1.GrafanaServiceAccount{
+			Namespace: "default",
+			Name:      "finalizer-no-instance",
+			Spec:      v1beta1.GrafanaServiceAccountSpec{InstanceName: "does-not-exist"},
+			Status:    v1beta1.GrafanaServiceAccountStatus{Account: &v1beta1.GrafanaServiceAccountInfo{}},
+		})
+		require.NoError(t, err)
 	})
 })
 

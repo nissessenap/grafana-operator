@@ -204,7 +204,7 @@ func (r *GrafanaDatasourceReconciler) deleteOldDatasource(ctx context.Context, c
 	log := logf.FromContext(ctx)
 	log.Info("Finalizing GrafanaDatasource")
 
-	instances, err := GetScopedMatchingInstances(ctx, r.Client, cr)
+	instances, err := getScopedMatchingInstancesForFinalize(ctx, r.Client, cr)
 	if err != nil {
 		log.Error(err, LogMsgGettingInstances)
 		return fmt.Errorf("%s: %w", LogMsgGettingInstances, err)

@@ -194,11 +194,11 @@ func (r *GrafanaServiceAccountReconciler) finalize(ctx context.Context, cr *v1be
 	// Get the Grafana CR for deletion
 	grafana, err := r.lookupGrafana(ctx, cr)
 	if err != nil {
-		if apierrors.IsNotFound(err) {
-			return nil
-		}
-
 		return err
+	}
+
+	if grafana == nil {
+		return nil
 	}
 
 	gClient, err := grafanaclient.NewGeneratedGrafanaClient(ctx, r.Client, grafana)

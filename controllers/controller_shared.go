@@ -151,7 +151,7 @@ func getScopedMatchingInstancesForFinalize(ctx context.Context, cl client.Client
 	return ready, nil
 }
 
-// Splits matching instances in the scope of the resource into ready instances and the names of unready ones
+// Splits matching instances in the scope of the resource into ready instances and the namespaced names of unready ones
 func listScopedMatchingInstances(ctx context.Context, cl client.Client, cr v1beta1.CommonResource) (ready []v1beta1.Grafana, unready []string, err error) {
 	instanceSelector := cr.MatchLabels()
 
@@ -189,7 +189,7 @@ func listScopedMatchingInstances(ctx context.Context, cl client.Client, cr v1bet
 		// admin url is required to interact with Grafana
 		// the instance or route might not yet be ready
 		if instance.Status.Stage != v1beta1.OperatorStageComplete || instance.Status.StageStatus != v1beta1.OperatorStageResultSuccess {
-			unready = append(unready, instance.Name)
+			unready = append(unready, client.ObjectKeyFromObject(&instance).String())
 			continue
 		}
 
