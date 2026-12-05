@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -24,6 +25,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -74,8 +76,6 @@ const (
 	FmtStrApplyErrors = "%v"
 )
 
-var ErrNoMatchingInstances = errors.New("no matching instances")
-
 type GrafanaCommonReconciler interface {
 	Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error
 	Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error)
@@ -102,6 +102,102 @@ func (c *Config) requeueAfter(d *metav1.Duration) time.Duration {
 // Significantly slower compared to the default exponential backoff
 func defaultRateLimiter() workqueue.TypedRateLimiter[reconcile.Request] {
 	return workqueue.NewTypedItemExponentialFailureRateLimiter[reconcile.Request](RequeueDelay, 120*time.Second)
+}
+
+func isGrafanaReady(instance *v1beta1.Grafana) bool {
+	return instance.Status.Stage == v1beta1.OperatorStageComplete && instance.Status.StageStatus == v1beta1.OperatorStageResultSuccess
+}
+
+// grafanaBecameSelectable passes Grafana events after which resources can match a different set of instances:
+// a ready instance appears, an instance becomes ready, or the labels of a ready instance change.
+// Other status updates must not pass. Every resource reconcile patches the resource lists in the Grafana status,
+// so passing those would re-enqueue all resources in a loop.
+func grafanaBecameSelectable() predicate.Predicate {
+	return predicate.Funcs{
+		CreateFunc: func(e event.CreateEvent) bool {
+			instance, ok := e.Object.(*v1beta1.Grafana)
+			return ok && isGrafanaReady(instance)
+		},
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			oldInstance, ok := e.ObjectOld.(*v1beta1.Grafana)
+			if !ok {
+				return false
+			}
+
+			newInstance, ok := e.ObjectNew.(*v1beta1.Grafana)
+			if !ok || !isGrafanaReady(newInstance) {
+				return false
+			}
+
+			return !isGrafanaReady(oldInstance) || !maps.Equal(oldInstance.Labels, newInstance.Labels)
+		},
+		DeleteFunc:  func(event.DeleteEvent) bool { return false },
+		GenericFunc: func(event.GenericEvent) bool { return false },
+	}
+}
+
+// enqueueAllOf maps any event to a request for every cached resource of the same kind as obj.
+// Matching resources against Grafana instances is left to the reconciler.
+func enqueueAllOf(cl client.Client, obj client.Object) handler.EventHandler {
+	return handler.EnqueueRequestsFromMapFunc(requestsForAllOf(cl, obj))
+}
+
+func requestsForAllOf(cl client.Client, obj client.Object) handler.MapFunc {
+	return func(ctx context.Context, _ client.Object) []reconcile.Request {
+		log := logf.FromContext(ctx)
+
+		// The typed list reads from the informer the controller already has for obj
+		list, err := newListFor(cl, obj)
+		if err != nil {
+			log.Error(err, "failed to build list for watch mapping")
+			return nil
+		}
+
+		if err := cl.List(ctx, list); err != nil {
+			log.Error(err, "failed to list resources for watch mapping")
+			return nil
+		}
+
+		requests := make([]reconcile.Request, 0, meta.LenList(list))
+
+		err = meta.EachListItem(list, func(item runtime.Object) error {
+			o, ok := item.(client.Object)
+			if !ok {
+				return fmt.Errorf("unexpected list item of type %T", item)
+			}
+
+			requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(o)})
+
+			return nil
+		})
+		if err != nil {
+			log.Error(err, "failed to map resources to requests")
+			return nil
+		}
+
+		return requests
+	}
+}
+
+func newListFor(cl client.Client, obj client.Object) (client.ObjectList, error) {
+	gvk, err := cl.GroupVersionKindFor(obj)
+	if err != nil {
+		return nil, err
+	}
+
+	listGVK := gvk.GroupVersion().WithKind(gvk.Kind + "List")
+
+	o, err := cl.Scheme().New(listGVK)
+	if err != nil {
+		return nil, err
+	}
+
+	list, ok := o.(client.ObjectList)
+	if !ok {
+		return nil, fmt.Errorf("%s is not a list", listGVK)
+	}
+
+	return list, nil
 }
 
 // Only matching instances in the scope of the resource are returned
@@ -150,7 +246,7 @@ func GetScopedMatchingInstances(ctx context.Context, cl client.Client, cr v1beta
 
 		// admin url is required to interact with Grafana
 		// the instance or route might not yet be ready
-		if instance.Status.Stage != v1beta1.OperatorStageComplete || instance.Status.StageStatus != v1beta1.OperatorStageResultSuccess {
+		if !isGrafanaReady(&instance) {
 			unreadyInstances = append(unreadyInstances, instance.Name)
 			continue
 		}
