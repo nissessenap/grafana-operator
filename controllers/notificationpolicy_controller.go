@@ -193,10 +193,7 @@ func (r *GrafanaNotificationPolicyReconciler) Reconcile(ctx context.Context, req
 		return ctrl.Result{}, fmt.Errorf("%s: %w", LogMsgApplyErrors, err)
 	}
 
-	if len(mergedRoutes) > 0 {
-		status := statusDiscoveredRoutes(mergedRoutes)
-		cr.Status.DiscoveredRoutes = &status
-	}
+	cr.Status.DiscoveredRoutes = statusDiscoveredRoutes(mergedRoutes)
 
 	if err := r.updateNotificationPolicyRoutesStatus(ctx, cr, mergedRoutes); err != nil {
 		log.Error(err, "failed to add merged events to routes")
@@ -336,7 +333,7 @@ func (r *GrafanaNotificationPolicyReconciler) finalize(ctx context.Context, cr *
 		}
 
 		if _, err := gClient.Provisioning.ResetPolicyTree(); err != nil { //nolint:errcheck
-			return fmt.Errorf("resetting policy tree")
+			return fmt.Errorf("resetting policy tree: %w", err)
 		}
 
 		err = removeAnnotation(ctx, r.Client, &grafana, annotationAppliedNotificationPolicy)
@@ -481,9 +478,13 @@ func (r *GrafanaNotificationPolicyReconciler) updateNotificationPolicyRoutesStat
 	return nil
 }
 
-// statusDiscoveredRoutes returns the list of discovered routes using the namespace and name
+// statusDiscoveredRoutes returns the list of discovered routes using the namespace and name, or nil when there are none
 // Used to display all discovered routes in the GrafanaNotificationPolicy status
-func statusDiscoveredRoutes(routes []*v1beta1.GrafanaNotificationPolicyRoute) []string {
+func statusDiscoveredRoutes(routes []*v1beta1.GrafanaNotificationPolicyRoute) *[]string {
+	if len(routes) == 0 {
+		return nil
+	}
+
 	discoveredRoutes := make([]string, len(routes))
 	for i, route := range routes {
 		discoveredRoutes[i] = fmt.Sprintf("%s/%s", route.Namespace, route.Name)
@@ -491,7 +492,7 @@ func statusDiscoveredRoutes(routes []*v1beta1.GrafanaNotificationPolicyRoute) []
 	// Reduce status updates by ensuring order of routes
 	slices.Sort(discoveredRoutes)
 
-	return discoveredRoutes
+	return &discoveredRoutes
 }
 
 // setInvalidSpecMutuallyExclusive sets the invalid spec condition due to the routeSelector being mutually exclusive with routes
