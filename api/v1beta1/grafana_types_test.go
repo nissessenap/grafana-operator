@@ -768,6 +768,7 @@ var _ = Describe("Grafana Status NamespacedResourceList with a stale Grafana", f
 		require.NoError(t, stale.AddNamespacedResource(ctx, cl, updated, updated.NamespacedResource()))
 
 		assert.Equal(t, NamespacedResourceList{updated.NamespacedResource(), ds3.NamespacedResource()}, stored(g))
+		assert.Equal(t, stored(g), stale.Status.Datasources)
 	})
 
 	It("removes its own entry when the index has shifted", func() {
