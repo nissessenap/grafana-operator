@@ -33,12 +33,13 @@ func NewInstrumentedRoundTripper(useProxy bool, tlsConfig *tls.Config, metrics .
 		transport.Proxy = nil
 	}
 
-	headers := make(map[string]string)
-	headers["user-agent"] = "grafana-operator/" + embeds.Version
+	return newInstrumentedRoundTripper(transport, metrics...)
+}
 
+func newInstrumentedRoundTripper(wrapped http.RoundTripper, metrics ...*prometheus.CounterVec) *instrumentedRoundTripper {
 	return &instrumentedRoundTripper{
-		wrapped: transport,
-		headers: headers,
+		wrapped: wrapped,
+		headers: map[string]string{"user-agent": "grafana-operator/" + embeds.Version},
 		metrics: metrics,
 	}
 }
