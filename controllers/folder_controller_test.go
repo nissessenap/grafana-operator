@@ -154,6 +154,15 @@ var _ = Describe("Folder reconciler", func() {
 	})
 
 	Context("when deleting the CR", func() {
+		var gClient *genapi.GrafanaHTTPAPI
+
+		BeforeEach(func() {
+			var err error
+
+			gClient, err = grafanaclient.NewGeneratedGrafanaClient(testCtx, cl, externalGrafanaCr)
+			require.NoError(t, err)
+		})
+
 		reconcile := func(req ctrl.Request) error {
 			r := &GrafanaFolderReconciler{Client: cl, Scheme: cl.Scheme()}
 			_, err := r.Reconcile(testCtx, req)
@@ -170,25 +179,27 @@ var _ = Describe("Folder reconciler", func() {
 			return grafana
 		}
 
-		trackedUID := func(cr *v1beta1.GrafanaFolder) (bool, string) {
+		createAndReconcile := func(name, customUID string) *v1beta1.GrafanaFolder {
 			GinkgoHelper()
 
-			found, uid := getGrafana().Status.Folders.Find(cr.Namespace, cr.Name)
-			if !found {
-				return false, ""
+			cr := &v1beta1.GrafanaFolder{
+				Namespace: "default",
+				Name:      name,
+				Spec: v1beta1.GrafanaFolderSpec{
+					GrafanaCommonSpec: commonSpecSynchronized,
+					CustomUID:         customUID,
+				},
 			}
+			req := tk8s.GetRequest(t, cr)
 
-			return true, *uid
+			require.NoError(t, cl.Create(testCtx, cr))
+			require.NoError(t, reconcile(req))
+			require.NoError(t, cl.Get(testCtx, req.NamespacedName, cr))
+
+			return cr
 		}
 
-		createRemoteFolder := func(gClient *genapi.GrafanaHTTPAPI, title, uid string) {
-			GinkgoHelper()
-
-			_, err := gClient.Folders.CreateFolder(&models.CreateFolderCommand{Title: title, UID: uid}) //nolint:errcheck
-			require.NoError(t, err)
-		}
-
-		requireRemoteFolderGone := func(gClient *genapi.GrafanaHTTPAPI, uid string) {
+		requireRemoteFolderGone := func(uid string) {
 			GinkgoHelper()
 
 			_, err := gClient.Folders.GetFolderByUID(uid) //nolint:errcheck
@@ -208,37 +219,25 @@ var _ = Describe("Folder reconciler", func() {
 			err := cl.Get(testCtx, req.NamespacedName, cr)
 			require.True(t, apierrors.IsNotFound(err), "CR should be gone after finalizing, got: %v", err)
 
-			found, _ := trackedUID(cr)
+			found, _ := getGrafana().Status.Folders.Find(cr.Namespace, cr.Name)
 			assert.False(t, found, "Folder should be removed from the Grafana status")
 		}
 
-		adoptFolder := func(gClient *genapi.GrafanaHTTPAPI, name, remoteUID string) *v1beta1.GrafanaFolder {
+		adoptFolder := func(name, remoteUID string) *v1beta1.GrafanaFolder {
 			GinkgoHelper()
 
-			createRemoteFolder(gClient, name, remoteUID)
+			_, err := gClient.Folders.CreateFolder(&models.CreateFolderCommand{Title: name, UID: remoteUID}) //nolint:errcheck
+			require.NoError(t, err)
 
-			cr := &v1beta1.GrafanaFolder{
-				Namespace: "default",
-				Name:      name,
-				Spec: v1beta1.GrafanaFolderSpec{
-					GrafanaCommonSpec: commonSpecSynchronized,
-				},
-			}
-			req := tk8s.GetRequest(t, cr)
-
-			require.NoError(t, cl.Create(testCtx, cr))
-
-			require.NoError(t, reconcile(req))
-
-			require.NoError(t, cl.Get(testCtx, req.NamespacedName, cr))
+			cr := createAndReconcile(name, "")
 			require.True(t, tk8s.HasCondition(t, cr, metav1.Condition{
 				Type:   conditionFolderUIDMismatch,
 				Reason: conditionReasonFolderUIDInferred,
 			}))
 
-			found, uid := trackedUID(cr)
+			found, uid := getGrafana().Status.Folders.Find(cr.Namespace, cr.Name)
 			require.True(t, found, "Adopted folder should be tracked in the Grafana status")
-			require.Equal(t, remoteUID, uid)
+			require.Equal(t, remoteUID, *uid)
 
 			return cr
 		}
@@ -246,56 +245,44 @@ var _ = Describe("Folder reconciler", func() {
 		It("deletes a folder adopted by title using the tracked UID", func() {
 			const remoteUID = "adopted-delete-uid"
 
-			gClient, err := grafanaclient.NewGeneratedGrafanaClient(testCtx, cl, externalGrafanaCr)
-			require.NoError(t, err)
-
-			cr := adoptFolder(gClient, "adopted-delete", remoteUID)
+			cr := adoptFolder("adopted-delete", remoteUID)
 
 			deleteAndFinalize(cr)
 
-			requireRemoteFolderGone(gClient, remoteUID)
+			requireRemoteFolderGone(remoteUID)
 		})
 
-		It("finalizes when the adopted folder is already gone from Grafana", func() {
-			const remoteUID = "adopted-gone-uid"
+		It("restores the tracked UID of an unchanged adopted folder", func() {
+			const remoteUID = "adopted-unchanged-uid"
 
-			gClient, err := grafanaclient.NewGeneratedGrafanaClient(testCtx, cl, externalGrafanaCr)
-			require.NoError(t, err)
-
-			cr := adoptFolder(gClient, "adopted-gone", remoteUID)
-
-			_, err = gClient.Folders.DeleteFolder(folders.NewDeleteFolderParams().WithFolderUID(remoteUID)) //nolint:errcheck
-			require.NoError(t, err)
-
-			deleteAndFinalize(cr)
-		})
-
-		It("falls back to the CR UID when the folder is not tracked in the Grafana status", func() {
-			gClient, err := grafanaclient.NewGeneratedGrafanaClient(testCtx, cl, externalGrafanaCr)
-			require.NoError(t, err)
-
-			cr := &v1beta1.GrafanaFolder{
-				Namespace: "default",
-				Name:      "untracked-delete",
-				Spec: v1beta1.GrafanaFolderSpec{
-					GrafanaCommonSpec: commonSpecSynchronized,
-					CustomUID:         "untracked-delete",
-				},
-			}
+			cr := adoptFolder("adopted-unchanged", remoteUID)
 			req := tk8s.GetRequest(t, cr)
-
-			require.NoError(t, cl.Create(testCtx, cr))
-
-			require.NoError(t, reconcile(req))
 
 			require.NoError(t, getGrafana().RemoveNamespacedResource(testCtx, cl, cr))
 
-			found, _ := trackedUID(cr)
-			require.False(t, found)
+			require.NoError(t, reconcile(req))
+
+			grafana := getGrafana()
+			found, uid := grafana.Status.Folders.Find(cr.Namespace, cr.Name)
+			require.True(t, found, "Unchanged folder should be tracked again in the Grafana status")
+			require.Equal(t, remoteUID, *uid)
+
+			require.NoError(t, reconcile(req))
+			require.Equal(t, grafana.ResourceVersion, getGrafana().ResourceVersion, "Tracking an unchanged folder should not patch the Grafana status")
 
 			deleteAndFinalize(cr)
 
-			requireRemoteFolderGone(gClient, cr.Spec.CustomUID)
+			requireRemoteFolderGone(remoteUID)
+		})
+
+		It("falls back to the CR UID when the folder is not tracked in the Grafana status", func() {
+			cr := createAndReconcile("untracked-delete", "untracked-delete")
+
+			require.NoError(t, getGrafana().RemoveNamespacedResource(testCtx, cl, cr))
+
+			deleteAndFinalize(cr)
+
+			requireRemoteFolderGone(cr.Spec.CustomUID)
 		})
 
 		It("keeps an unmanaged folder sharing the title of a folder with spec.uid", func() {
@@ -304,28 +291,14 @@ var _ = Describe("Folder reconciler", func() {
 				unmanagedUID = "shared-title-unmanaged"
 			)
 
-			gClient, err := grafanaclient.NewGeneratedGrafanaClient(testCtx, cl, externalGrafanaCr)
+			_, err := gClient.Folders.CreateFolder(&models.CreateFolderCommand{Title: title, UID: unmanagedUID}) //nolint:errcheck
 			require.NoError(t, err)
 
-			createRemoteFolder(gClient, title, unmanagedUID)
-
-			cr := &v1beta1.GrafanaFolder{
-				Namespace: "default",
-				Name:      title,
-				Spec: v1beta1.GrafanaFolderSpec{
-					GrafanaCommonSpec: commonSpecSynchronized,
-					CustomUID:         "shared-title-managed",
-				},
-			}
-			req := tk8s.GetRequest(t, cr)
-
-			require.NoError(t, cl.Create(testCtx, cr))
-
-			require.NoError(t, reconcile(req))
+			cr := createAndReconcile(title, "shared-title-managed")
 
 			deleteAndFinalize(cr)
 
-			requireRemoteFolderGone(gClient, cr.Spec.CustomUID)
+			requireRemoteFolderGone(cr.Spec.CustomUID)
 
 			_, err = gClient.Folders.GetFolderByUID(unmanagedUID) //nolint:errcheck
 			require.NoErrorf(t, err, "Unmanaged folder should be left in Grafana")

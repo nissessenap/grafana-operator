@@ -237,7 +237,7 @@ func (r *GrafanaFolderReconciler) onFolderCreated(ctx context.Context, grafana *
 	// Update when missing, the CR is updated or parentFolder has changed.
 	if exists && cr.Unchanged() && parentFolderUID == remoteParent {
 		log.V(1).Info("folder unchanged. skipping remaining requests")
-		return remoteUID, nil
+		return remoteUID, grafana.AddNamespacedResource(ctx, r.Client, cr, cr.NamespacedResource(remoteUID))
 	}
 
 	if exists {
