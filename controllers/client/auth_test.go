@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"os"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -554,4 +555,30 @@ func TestGetBearerToken(t *testing.T) {
 			tokenAndCacheAreValid(t, got, wantToken, wantExp)
 		})
 	})
+}
+
+func TestGetBearerTokenConcurrent(t *testing.T) {
+	jwtCache = nil
+
+	wantToken := getFakeToken(t, time.Now().Add(time.Hour))
+	f := createFileWithContent(t, wantToken)
+
+	const callers = 16
+
+	tokens := make([]string, callers)
+	errs := make([]error, callers)
+
+	var wg sync.WaitGroup
+	for i := range callers {
+		wg.Go(func() {
+			tokens[i], errs[i] = getBearerToken(f.Name())
+		})
+	}
+
+	wg.Wait()
+
+	for i := range callers {
+		require.NoError(t, errs[i])
+		assert.Equal(t, wantToken, tokens[i])
+	}
 }
