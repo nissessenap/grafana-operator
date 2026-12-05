@@ -182,7 +182,7 @@ func (r *GrafanaLibraryPanelReconciler) Reconcile(ctx context.Context, req ctrl.
 	cr.Status.Hash = hash
 	cr.Status.UID = content.GetGrafanaUID(cr, contentUID)
 
-	if err := resolver.UpdateCache(contentModel); err != nil {
+	if err := resolver.UpdateCache(); err != nil {
 		log.Error(err, LogMsgUpdateCache)
 	}
 
