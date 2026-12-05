@@ -257,7 +257,7 @@ func (r *GrafanaLibraryPanelReconciler) finalize(ctx context.Context, cr *v1beta
 
 	uid := content.GetGrafanaUID(cr, cr.Status.UID)
 
-	instances, err := GetScopedMatchingInstances(ctx, r.Client, cr)
+	instances, err := getScopedMatchingInstancesForFinalize(ctx, r.Client, cr)
 	if err != nil {
 		log.Error(err, LogMsgGettingInstances)
 		return fmt.Errorf("%s: %w", LogMsgGettingInstances, err)

@@ -674,6 +674,17 @@ var _ = Describe("GetMatchingInstances functions", Ordered, func() {
 			assert.NotEmpty(t, instances)
 			assert.Len(t, instances, 1)
 		})
+		It("Ignores unready instances outside the namespace when finalizing", func() {
+			outsideFolder := denyFolder.DeepCopy()
+			outsideFolder.Namespace = "default"
+
+			instances, err := getScopedMatchingInstancesForFinalize(testCtx, cl, outsideFolder)
+			require.NoError(t, err)
+
+			for _, instance := range instances {
+				assert.Equal(t, "default", instance.Namespace)
+			}
+		})
 	})
 })
 

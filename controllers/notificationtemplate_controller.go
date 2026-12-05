@@ -165,7 +165,7 @@ func (r *GrafanaNotificationTemplateReconciler) finalize(ctx context.Context, cr
 	log := logf.FromContext(ctx)
 	log.Info("Finalizing GrafanaNotificationTemplate")
 
-	instances, err := GetScopedMatchingInstances(ctx, r.Client, cr)
+	instances, err := getScopedMatchingInstancesForFinalize(ctx, r.Client, cr)
 	if err != nil {
 		log.Error(err, LogMsgGettingInstances)
 		return fmt.Errorf("%s: %w", LogMsgGettingInstances, err)
