@@ -30,6 +30,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
@@ -160,9 +161,9 @@ func (r *GrafanaNotificationPolicyReconciler) Reconcile(ctx context.Context, req
 	if len(instances) == 0 {
 		setNoMatchingInstancesCondition(&cr.Status.Conditions, cr.Generation, err)
 		meta.RemoveStatusCondition(&cr.Status.Conditions, conditionNotificationPolicySynchronized)
-		log.Error(ErrNoMatchingInstances, LogMsgNoMatchingInstances)
+		log.Info(LogMsgNoMatchingInstances)
 
-		return ctrl.Result{}, fmt.Errorf("%s: %w", LogMsgNoMatchingInstances, ErrNoMatchingInstances)
+		return ctrl.Result{RequeueAfter: r.Cfg.requeueAfter(cr.Spec.ResyncPeriod)}, nil
 	}
 
 	removeNoMatchingInstance(&cr.Status.Conditions)
@@ -351,7 +352,8 @@ func (r *GrafanaNotificationPolicyReconciler) finalize(ctx context.Context, cr *
 // SetupWithManager sets up the controller with the Manager.
 func (r *GrafanaNotificationPolicyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&v1beta1.GrafanaNotificationPolicy{}).
+		For(&v1beta1.GrafanaNotificationPolicy{}, builder.WithPredicates(ignoreStatusUpdates())).
+		Watches(&v1beta1.Grafana{}, enqueueAllOf(mgr.GetClient(), &v1beta1.GrafanaNotificationPolicy{}), builder.WithPredicates(grafanaBecameSelectable())).
 		Watches(&v1beta1.GrafanaContactPoint{}, handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, o client.Object) []reconcile.Request {
 			log := logf.FromContext(ctx).WithName("GrafanaNotificationPolicyReconciler")
 			// resync all notification policies for now. Can be optimized by comparing instance selectors
@@ -370,7 +372,7 @@ func (r *GrafanaNotificationPolicyReconciler) SetupWithManager(mgr ctrl.Manager)
 			}
 
 			return requests
-		})).
+		}), builder.WithPredicates(ignoreStatusUpdates())).
 		Watches(&v1beta1.GrafanaNotificationPolicyRoute{}, handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, o client.Object) []reconcile.Request {
 			log := logf.FromContext(ctx).WithName("GrafanaNotificationPolicyReconciler")
 
@@ -420,8 +422,7 @@ func (r *GrafanaNotificationPolicyReconciler) SetupWithManager(mgr ctrl.Manager)
 			}
 
 			return requests
-		})).
-		WithEventFilter(ignoreStatusUpdates()).
+		}), builder.WithPredicates(ignoreStatusUpdates())).
 		Complete(r)
 }
 

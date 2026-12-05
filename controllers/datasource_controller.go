@@ -116,9 +116,9 @@ func (r *GrafanaDatasourceReconciler) Reconcile(ctx context.Context, req ctrl.Re
 		cr.Status.NoMatchingInstances = true
 		setNoMatchingInstancesCondition(&cr.Status.Conditions, cr.Generation, err)
 		meta.RemoveStatusCondition(&cr.Status.Conditions, conditionDatasourceSynchronized)
-		log.Error(ErrNoMatchingInstances, LogMsgNoMatchingInstances)
+		log.Info(LogMsgNoMatchingInstances)
 
-		return ctrl.Result{}, fmt.Errorf("%s: %w", LogMsgNoMatchingInstances, ErrNoMatchingInstances)
+		return ctrl.Result{RequeueAfter: r.Cfg.requeueAfter(cr.Spec.ResyncPeriod)}, nil
 	}
 
 	cr.Status.NoMatchingInstances = false
@@ -373,6 +373,7 @@ func (r *GrafanaDatasourceReconciler) SetupWithManager(ctx context.Context, mgr 
 			&corev1.ConfigMap{},
 			handler.EnqueueRequestsFromMapFunc(r.requestsForChangeByField(configMapIndexKey)),
 		).
+		Watches(&v1beta1.Grafana{}, enqueueAllOf(mgr.GetClient(), &v1beta1.GrafanaDatasource{}), builder.WithPredicates(grafanaBecameSelectable())).
 		Complete(r)
 }
 

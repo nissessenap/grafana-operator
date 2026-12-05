@@ -38,7 +38,6 @@ var _ = Describe("NotificationTemplate Reconciler: Provoke Conditions", func() {
 				Type:   conditionNoMatchingInstance,
 				Reason: conditionReasonEmptyAPIReply,
 			},
-			wantErr: ErrNoMatchingInstances.Error(),
 		},
 		{
 			name: "Failed to apply to instance",

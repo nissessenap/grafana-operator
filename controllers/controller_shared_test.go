@@ -29,7 +29,13 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
 // Reusable objectMetas and CommonSpecs to make test tables less verbose
@@ -804,4 +810,183 @@ func TestExceptDeploymentReplicas(t *testing.T) {
 			assert.Equal(t, tt.want, got)
 		})
 	}
+}
+
+func TestGrafanaBecameSelectable(t *testing.T) {
+	ready := v1beta1.GrafanaStatus{
+		Stage:       v1beta1.OperatorStageComplete,
+		StageStatus: v1beta1.OperatorStageResultSuccess,
+	}
+	labels := map[string]string{"dashboards": "grafana"}
+
+	updates := []struct {
+		name string
+		old  *v1beta1.Grafana
+		new  *v1beta1.Grafana
+		want bool
+	}{
+		{
+			name: "becomes ready",
+			old:  &v1beta1.Grafana{Status: v1beta1.GrafanaStatus{Stage: v1beta1.OperatorStageDeployment, StageStatus: v1beta1.OperatorStageResultInProgress}},
+			new:  &v1beta1.Grafana{Status: ready},
+			want: true,
+		},
+		{
+			name: "first status",
+			old:  &v1beta1.Grafana{},
+			new:  &v1beta1.Grafana{Status: ready},
+			want: true,
+		},
+		{
+			name: "recovers from failed complete stage",
+			old:  &v1beta1.Grafana{Status: v1beta1.GrafanaStatus{Stage: v1beta1.OperatorStageComplete, StageStatus: v1beta1.OperatorStageResultFailed}},
+			new:  &v1beta1.Grafana{Status: ready},
+			want: true,
+		},
+		{
+			name: "label added to ready instance",
+			old:  &v1beta1.Grafana{Status: ready},
+			new:  &v1beta1.Grafana{Labels: labels, Status: ready},
+			want: true,
+		},
+		{
+			name: "label value changed on ready instance",
+			old:  &v1beta1.Grafana{Labels: labels, Status: ready},
+			new:  &v1beta1.Grafana{Labels: map[string]string{"dashboards": "other"}, Status: ready},
+			want: true,
+		},
+		{
+			name: "label removed from ready instance",
+			old:  &v1beta1.Grafana{Labels: labels, Status: ready},
+			new:  &v1beta1.Grafana{Status: ready},
+			want: true,
+		},
+		{
+			name: "label changed on unready instance",
+			old:  &v1beta1.Grafana{},
+			new:  &v1beta1.Grafana{Labels: labels},
+			want: false,
+		},
+		{
+			name: "no change",
+			old:  &v1beta1.Grafana{Labels: labels, Status: ready},
+			new:  &v1beta1.Grafana{Labels: labels, Status: ready},
+			want: false,
+		},
+		{
+			name: "status resource list changed",
+			old:  &v1beta1.Grafana{Status: ready},
+			new: &v1beta1.Grafana{Status: v1beta1.GrafanaStatus{
+				Stage:       ready.Stage,
+				StageStatus: ready.StageStatus,
+				Dashboards:  v1beta1.NamespacedResourceList{"default/dashboard/uid"},
+				Datasources: v1beta1.NamespacedResourceList{"default/datasource/uid"},
+			}},
+			want: false,
+		},
+		{
+			name: "spec changed",
+			old:  &v1beta1.Grafana{Generation: 1, Status: ready},
+			new: &v1beta1.Grafana{
+				Generation: 2,
+				Spec:       v1beta1.GrafanaSpec{Version: "12.0.0"},
+				Status:     ready,
+			},
+			want: false,
+		},
+		{
+			name: "annotation changed",
+			old:  &v1beta1.Grafana{Status: ready},
+			new:  &v1beta1.Grafana{Annotations: map[string]string{"a": "b"}, Status: ready},
+			want: false,
+		},
+		{
+			name: "becomes unready",
+			old:  &v1beta1.Grafana{Status: ready},
+			new:  &v1beta1.Grafana{Status: v1beta1.GrafanaStatus{Stage: v1beta1.OperatorStageComplete, StageStatus: v1beta1.OperatorStageResultFailed}},
+			want: false,
+		},
+	}
+
+	p := grafanaBecameSelectable()
+
+	for _, tt := range updates {
+		t.Run("update: "+tt.name, func(t *testing.T) {
+			got := p.Update(event.UpdateEvent{ObjectOld: tt.old, ObjectNew: tt.new})
+			assert.Equal(t, tt.want, got)
+		})
+	}
+
+	t.Run("update: other kinds are ignored", func(t *testing.T) {
+		got := p.Update(event.UpdateEvent{ObjectOld: &corev1.ConfigMap{}, ObjectNew: &corev1.ConfigMap{Labels: labels}})
+		assert.False(t, got)
+	})
+
+	t.Run("create: ready instance", func(t *testing.T) {
+		assert.True(t, p.Create(event.CreateEvent{Object: &v1beta1.Grafana{Status: ready}}))
+	})
+
+	t.Run("create: unready instance", func(t *testing.T) {
+		assert.False(t, p.Create(event.CreateEvent{Object: &v1beta1.Grafana{}}))
+	})
+
+	t.Run("delete and generic", func(t *testing.T) {
+		assert.False(t, p.Delete(event.DeleteEvent{Object: &v1beta1.Grafana{Status: ready}}))
+		assert.False(t, p.Generic(event.GenericEvent{Object: &v1beta1.Grafana{Status: ready}}))
+	})
+}
+
+func TestRequestsForAllOf(t *testing.T) {
+	folders := []client.Object{
+		&v1beta1.GrafanaFolder{Namespace: "a", Name: "one"},
+		&v1beta1.GrafanaFolder{Namespace: "b", Name: "two"},
+	}
+	other := &v1beta1.GrafanaMuteTiming{Namespace: "a", Name: "other-kind"}
+
+	s := runtime.NewScheme()
+	require.NoError(t, v1beta1.AddToScheme(s))
+
+	newClient := func(funcs interceptor.Funcs, objs ...client.Object) client.Client {
+		return fake.NewClientBuilder().WithScheme(s).WithObjects(objs...).WithInterceptorFuncs(funcs).Build()
+	}
+
+	t.Run("returns every resource of the kind in all namespaces", func(t *testing.T) {
+		cl := newClient(interceptor.Funcs{}, append(folders, other)...)
+
+		got := requestsForAllOf(cl, &v1beta1.GrafanaFolder{})(t.Context(), &v1beta1.Grafana{})
+
+		want := []reconcile.Request{
+			{Namespace: "a", Name: "one"},
+			{Namespace: "b", Name: "two"},
+		}
+		assert.ElementsMatch(t, want, got)
+	})
+
+	t.Run("returns nothing when no resources exist", func(t *testing.T) {
+		cl := newClient(interceptor.Funcs{}, other)
+
+		got := requestsForAllOf(cl, &v1beta1.GrafanaFolder{})(t.Context(), &v1beta1.Grafana{})
+
+		assert.Empty(t, got)
+	})
+
+	t.Run("returns nothing when listing fails", func(t *testing.T) {
+		cl := newClient(interceptor.Funcs{
+			List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error {
+				return errors.New("list failed")
+			},
+		}, folders...)
+
+		got := requestsForAllOf(cl, &v1beta1.GrafanaFolder{})(t.Context(), &v1beta1.Grafana{})
+
+		assert.Empty(t, got)
+	})
+
+	t.Run("returns nothing for a kind missing from the scheme", func(t *testing.T) {
+		cl := newClient(interceptor.Funcs{}, folders...)
+
+		got := requestsForAllOf(cl, &unstructured.Unstructured{})(t.Context(), &v1beta1.Grafana{})
+
+		assert.Empty(t, got)
+	})
 }
