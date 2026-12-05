@@ -2,6 +2,8 @@ package v1beta1
 
 import (
 	"context"
+	"fmt"
+	"sync"
 	"testing"
 
 	"github.com/grafana/grafana-operator/v5/pkg/tk8s"
@@ -648,6 +650,155 @@ var _ = Describe("Grafana Status NamespacedResourceList CRUD", Ordered, func() {
 			assert.Equal(t, 2, idx)
 			assert.Equal(t, ds3.NamespacedResource(), result.Status.Datasources[idx])
 		})
+	})
+})
+
+var _ = Describe("Grafana Status NamespacedResourceList with a stale Grafana", func() {
+	t := GinkgoT()
+
+	ctx := context.Background()
+
+	newDatasource := func(name string) *GrafanaDatasource {
+		return &GrafanaDatasource{
+			Name:      name,
+			Namespace: "default",
+			Spec:      GrafanaDatasourceSpec{CustomUID: name + "-uid"},
+		}
+	}
+
+	ds1 := newDatasource("stale-ds-one")
+	ds2 := newDatasource("stale-ds-two")
+	ds3 := newDatasource("stale-ds-three")
+
+	// Creates a Grafana with the given datasources in its status
+	// and returns the object as last seen from the API server.
+	setup := func(name string, datasources ...*GrafanaDatasource) *Grafana {
+		g := &Grafana{Name: name, Namespace: "default"}
+		require.NoError(t, cl.Create(ctx, g))
+
+		g.Status.Stage = OperatorStageComplete
+		g.Status.StageStatus = OperatorStageResultSuccess
+		require.NoError(t, cl.Status().Update(ctx, g))
+
+		for _, ds := range datasources {
+			require.NoError(t, g.AddNamespacedResource(ctx, cl, ds, ds.NamespacedResource()))
+		}
+
+		return g
+	}
+
+	stored := func(g *Grafana) NamespacedResourceList {
+		result := &Grafana{}
+		require.NoError(t, cl.Get(ctx, client.ObjectKeyFromObject(g), result))
+
+		return result.Status.Datasources
+	}
+
+	It("keeps entries added by another writer when the stale list is empty", func() {
+		g := setup("stale-add-empty")
+		stale := g.DeepCopy()
+
+		require.NoError(t, g.AddNamespacedResource(ctx, cl, ds1, ds1.NamespacedResource()))
+		require.NoError(t, stale.AddNamespacedResource(ctx, cl, ds2, ds2.NamespacedResource()))
+
+		assert.Equal(t, NamespacedResourceList{ds1.NamespacedResource(), ds2.NamespacedResource()}, stored(g))
+	})
+
+	It("keeps every entry when concurrent writers start from an empty list", func() {
+		g := setup("stale-add-concurrent")
+
+		const writers = 10
+
+		want := make(NamespacedResourceList, 0, writers)
+		errs := make([]error, writers)
+
+		var wg sync.WaitGroup
+
+		for i := range writers {
+			ds := newDatasource(fmt.Sprintf("stale-ds-concurrent-%d", i))
+			want = append(want, ds.NamespacedResource())
+			stale := g.DeepCopy()
+
+			wg.Go(func() {
+				errs[i] = stale.AddNamespacedResource(ctx, cl, ds, ds.NamespacedResource())
+			})
+		}
+
+		wg.Wait()
+
+		for _, err := range errs {
+			require.NoError(t, err)
+		}
+
+		assert.ElementsMatch(t, want, stored(g))
+	})
+
+	It("adds the entry when the list was emptied by another writer", func() {
+		g := setup("stale-add-emptied", ds1)
+		stale := g.DeepCopy()
+
+		require.NoError(t, g.RemoveNamespacedResource(ctx, cl, ds1))
+		require.NoError(t, stale.AddNamespacedResource(ctx, cl, ds2, ds2.NamespacedResource()))
+
+		assert.Equal(t, NamespacedResourceList{ds2.NamespacedResource()}, stored(g))
+	})
+
+	It("adds the entry when the list was dropped by another writer", func() {
+		g := setup("stale-add-dropped", ds1)
+		stale := g.DeepCopy()
+
+		g.Status.Datasources = nil
+		require.NoError(t, cl.Status().Update(ctx, g))
+
+		updated := newDatasource(ds1.Name)
+		updated.Spec.CustomUID = "changed-uid"
+		require.NoError(t, stale.AddNamespacedResource(ctx, cl, updated, updated.NamespacedResource()))
+
+		assert.Equal(t, NamespacedResourceList{updated.NamespacedResource()}, stored(g))
+	})
+
+	It("updates its own entry when the index has shifted", func() {
+		g := setup("stale-replace-shifted", ds1, ds2, ds3)
+		stale := g.DeepCopy()
+
+		require.NoError(t, g.RemoveNamespacedResource(ctx, cl, ds1))
+
+		updated := newDatasource(ds2.Name)
+		updated.Spec.CustomUID = "changed-uid"
+		require.NoError(t, stale.AddNamespacedResource(ctx, cl, updated, updated.NamespacedResource()))
+
+		assert.Equal(t, NamespacedResourceList{updated.NamespacedResource(), ds3.NamespacedResource()}, stored(g))
+		assert.Equal(t, stored(g), stale.Status.Datasources)
+	})
+
+	It("removes its own entry when the index has shifted", func() {
+		g := setup("stale-remove-shifted", ds1, ds2, ds3)
+		stale := g.DeepCopy()
+
+		require.NoError(t, g.RemoveNamespacedResource(ctx, cl, ds1))
+		require.NoError(t, stale.RemoveNamespacedResource(ctx, cl, ds2))
+
+		assert.Equal(t, NamespacedResourceList{ds3.NamespacedResource()}, stored(g))
+	})
+
+	It("removes nothing when the entry is already gone", func() {
+		g := setup("stale-remove-gone", ds1, ds2, ds3)
+		stale := g.DeepCopy()
+
+		require.NoError(t, g.RemoveNamespacedResource(ctx, cl, ds2))
+		require.NoError(t, stale.RemoveNamespacedResource(ctx, cl, ds2))
+
+		assert.Equal(t, NamespacedResourceList{ds1.NamespacedResource(), ds3.NamespacedResource()}, stored(g))
+	})
+
+	It("removes the last entry when the index is out of range", func() {
+		g := setup("stale-remove-last", ds1, ds2)
+		stale := g.DeepCopy()
+
+		require.NoError(t, g.RemoveNamespacedResource(ctx, cl, ds1))
+		require.NoError(t, stale.RemoveNamespacedResource(ctx, cl, ds2))
+
+		assert.Empty(t, stored(g))
 	})
 })
 
