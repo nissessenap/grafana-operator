@@ -65,7 +65,7 @@ func getLatestGrafanaComRevision(ctx context.Context, cr v1beta1.GrafanaContentR
 
 	httpClient := grafanaclient.NewInstrumentedRoundTripper(true, tlsConfig, metrics.GrafanaComAPIRevisionRequests.MustCurryWith(prometheus.Labels{
 		"kind":     cr.GetObjectKind().GroupVersionKind().Kind,
-		"resource": fmt.Sprintf("%v/%v", cr.GetNamespace(), cr.GetName()),
+		"resource": metrics.ContentResourceLabel(cr.GetNamespace(), cr.GetName()),
 	}))
 
 	response, err := httpClient.RoundTrip(request)

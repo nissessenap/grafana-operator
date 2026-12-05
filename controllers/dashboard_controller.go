@@ -34,6 +34,7 @@ import (
 	"github.com/grafana/grafana-operator/v5/api/v1beta1"
 	grafanaclient "github.com/grafana/grafana-operator/v5/controllers/client"
 	"github.com/grafana/grafana-operator/v5/controllers/content"
+	"github.com/grafana/grafana-operator/v5/controllers/metrics"
 	"github.com/itchyny/gojq"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -81,6 +82,8 @@ func (r *GrafanaDashboardReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	err := r.Get(ctx, req.NamespacedName, cr)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
+			metrics.DeleteContentSeries("GrafanaDashboard", req.Namespace, req.Name)
+
 			return ctrl.Result{}, nil
 		}
 

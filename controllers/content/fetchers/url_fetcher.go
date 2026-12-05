@@ -37,7 +37,7 @@ func FetchFromURL(ctx context.Context, cr v1beta1.GrafanaContentResource, cl cli
 
 	contentMetric, err := metrics.ContentURLRequests.CurryWith(prometheus.Labels{
 		"kind":     cr.GetObjectKind().GroupVersionKind().Kind,
-		"resource": fmt.Sprintf("%v/%v", cr.GetNamespace(), cr.GetName()),
+		"resource": metrics.ContentResourceLabel(cr.GetNamespace(), cr.GetName()),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("building dashboards metric: %w", err)
@@ -46,7 +46,7 @@ func FetchFromURL(ctx context.Context, cr v1beta1.GrafanaContentResource, cl cli
 	// this is a documented deprecated metric but we don't want to fail lint
 	//nolint:staticcheck
 	dashboardMetric, err := metrics.DashboardURLRequests.CurryWith(prometheus.Labels{
-		"dashboard": fmt.Sprintf("%v/%v", cr.GetNamespace(), cr.GetName()),
+		"dashboard": metrics.ContentResourceLabel(cr.GetNamespace(), cr.GetName()),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("building dashboards metric: %w", err)

@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/grafana/grafana-operator/v5/api/v1beta1"
 	"github.com/grafana/grafana-operator/v5/pkg/tk8s"
@@ -963,4 +964,59 @@ func TestRequestsForAllOf(t *testing.T) {
 
 		assert.Empty(t, got)
 	})
+}
+
+func TestRequeueAfter(t *testing.T) {
+	tests := []struct {
+		name string
+		cfg  *Config
+		spec *metav1.Duration
+		want time.Duration
+	}{
+		{
+			name: "default when nothing is configured",
+			want: DefaultReSyncPeriod,
+		},
+		{
+			name: "operator config overrides the default",
+			cfg:  &Config{ResyncPeriod: time.Hour},
+			want: time.Hour,
+		},
+		{
+			name: "resource overrides operator config",
+			cfg:  &Config{ResyncPeriod: time.Hour},
+			spec: &metav1.Duration{Duration: 30 * time.Second},
+			want: 30 * time.Second,
+		},
+		{
+			name: "zero on the resource overrides operator config",
+			cfg:  &Config{ResyncPeriod: time.Hour},
+			spec: &metav1.Duration{},
+			want: 0,
+		},
+		{
+			name: "zero period is not turned into a requeue",
+			cfg:  &Config{},
+			want: 0,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			upper := tt.want + time.Duration(float64(tt.want)*resyncJitterFactor)
+			seen := map[time.Duration]struct{}{}
+
+			for range 100 {
+				got := tt.cfg.requeueAfter(tt.spec)
+				assert.GreaterOrEqual(t, got, tt.want, "never resync earlier than configured")
+				assert.LessOrEqual(t, got, upper)
+
+				seen[got] = struct{}{}
+			}
+
+			if tt.want > 0 {
+				assert.Greater(t, len(seen), 1, "period should be jittered")
+			}
+		})
+	}
 }

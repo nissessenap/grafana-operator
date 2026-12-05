@@ -101,6 +101,7 @@ func (r *GrafanaReconciler) reconcile(ctx context.Context, req ctrl.Request) (ct
 	if err != nil {
 		if apierrors.IsNotFound(err) {
 			grafanaclient.ForgetInstance(req.NamespacedName)
+			metrics.DeleteInstanceSeries(req.Namespace, req.Name)
 
 			return ctrl.Result{}, nil
 		}
