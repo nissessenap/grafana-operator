@@ -62,7 +62,7 @@ defaultResyncPeriod: 10m
 # Results in less GC cycles when there's memory to spare and more when nearing the limit to reduce OOM kills.
 gomemlimitRatio: "0.9"
 
-# -- Maximum number of concurrent reconciles per Custom Resource.
+# -- Maximum number of concurrent reconciles per controller. Applies to every controller, each one gets its own pool of workers.
 maxConcurrentReconciles: 1
 
 # -- Determines if the target cluster is OpenShift. Additional rbac permissions for routes will be added on OpenShift
