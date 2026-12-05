@@ -18,6 +18,7 @@ package controllers
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"reflect"
@@ -696,12 +697,28 @@ func (r *GrafanaDashboardReconciler) matchesStateInGrafana(exists bool, model ma
 		localValue := model[key]
 
 		remoteValue := remoteModel[key]
-		if !reflect.DeepEqual(localValue, remoteValue) {
+		if !reflect.DeepEqual(localValue, remoteValue) && !equalAsJSON(localValue, remoteValue) {
 			return false, nil
 		}
 	}
 
 	return true, nil
+}
+
+// equalAsJSON reports whether local serializes to the same JSON value as the decoded remote.
+// Patches yield Go number types (int, *big.Int) that never DeepEqual the float64 of a decoded response.
+func equalAsJSON(local, remote any) bool {
+	encoded, err := json.Marshal(local)
+	if err != nil {
+		return false
+	}
+
+	var decoded any
+	if err := json.Unmarshal(encoded, &decoded); err != nil {
+		return false
+	}
+
+	return reflect.DeepEqual(decoded, remote)
 }
 
 // publicSharingMatchesStateInGrafana checks whether a public dashboard share exists in Grafana and its contents matches the model defined in the custom resources
