@@ -19,6 +19,7 @@ package controllers
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"reflect"
 
@@ -41,12 +42,15 @@ import (
 )
 
 const (
-	conditionAlertGroupSynchronized = "AlertGroupSynchronized"
-	conditionReasonInvalidDuration  = "InvalidDuration"
+	conditionAlertGroupSynchronized       = "AlertGroupSynchronized"
+	conditionReasonInvalidDuration        = "InvalidDuration"
+	conditionReasonMissingFolderReference = "MissingFolderReference"
 
 	LogMsgMissingFolderReference = "folder uid not found, AlertRuleGroup must include a folder reference (folderUID/folderRef)"
 	LogMsgConvertingToAPIModel   = "failed to convert GrafanaAlertRuleGroup to Grafana model"
 )
+
+var errEmptyFolderUID = errors.New("empty folder uid")
 
 // GrafanaAlertRuleGroupReconciler reconciles a GrafanaAlertRuleGroup object
 type GrafanaAlertRuleGroupReconciler struct {
@@ -128,8 +132,11 @@ func (r *GrafanaAlertRuleGroupReconciler) Reconcile(ctx context.Context, req ctr
 	}
 
 	if folderUID == "" {
-		log.Error(err, LogMsgMissingFolderReference)
-		return ctrl.Result{}, fmt.Errorf("%s: %w", LogMsgMissingFolderReference, err)
+		setInvalidSpec(&cr.Status.Conditions, cr.Generation, conditionReasonMissingFolderReference, LogMsgMissingFolderReference)
+		meta.RemoveStatusCondition(&cr.Status.Conditions, conditionAlertGroupSynchronized)
+		log.Error(errEmptyFolderUID, LogMsgMissingFolderReference)
+
+		return ctrl.Result{}, fmt.Errorf("%s: %w", LogMsgMissingFolderReference, errEmptyFolderUID)
 	}
 
 	var disableProvenance *string

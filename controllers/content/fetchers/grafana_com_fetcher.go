@@ -5,7 +5,9 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"slices"
 
@@ -19,6 +21,8 @@ import (
 )
 
 const grafanaComDashboardsAPIEndpoint = "https://grafana.com/api/dashboards"
+
+var errNoRevisions = errors.New("no revisions found")
 
 func FetchFromGrafanaCom(ctx context.Context, cr v1beta1.GrafanaContentResource, cl client.Client) ([]byte, error) {
 	c := cache.GetContentCache(cr)
@@ -78,6 +82,10 @@ func getLatestGrafanaComRevision(ctx context.Context, cr v1beta1.GrafanaContentR
 		return -1, fmt.Errorf("unexpected status code when requesting revisions, got %v for dashboard %v", response.StatusCode, cr.GetName())
 	}
 
+	return latestRevision(response.Body)
+}
+
+func latestRevision(body io.Reader) (int, error) {
 	type dashboardRevisionItem struct {
 		Revision int `json:"revision"`
 	}
@@ -88,9 +96,13 @@ func getLatestGrafanaComRevision(ctx context.Context, cr v1beta1.GrafanaContentR
 
 	var listResponse listDashboardRevisionsResponse
 
-	err = json.NewDecoder(response.Body).Decode(&listResponse)
+	err := json.NewDecoder(body).Decode(&listResponse)
 	if err != nil {
 		return -1, err
+	}
+
+	if len(listResponse.Items) == 0 {
+		return -1, errNoRevisions
 	}
 
 	latest := slices.MaxFunc(listResponse.Items, func(a, b dashboardRevisionItem) int {

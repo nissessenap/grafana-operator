@@ -151,7 +151,7 @@ func (r *GrafanaContactPointReconciler) Reconcile(ctx context.Context, req ctrl.
 		meta.RemoveStatusCondition(&cr.Status.Conditions, conditionContactPointSynchronized)
 		log.Error(err, LogMsgContactPointSettings)
 
-		return ctrl.Result{}, fmt.Errorf("%s: %w", LogMsgContactPointSettings, ErrMissingContactPointReceiver)
+		return ctrl.Result{}, fmt.Errorf("%s: %w", LogMsgContactPointSettings, err)
 	}
 
 	removeInvalidSpec(&cr.Status.Conditions)

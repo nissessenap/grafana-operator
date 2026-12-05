@@ -566,8 +566,5 @@ func getLabelSelectors(watchLabelSelectors string) (labels.Selector, error) {
 		labelSelectors = labels.Everything() // Match any labels
 	}
 
-	managedByLabelSelector, _ := labels.SelectorFromSet(resources.GetCommonLabels()).Requirements()
-	labelSelectors.Add(managedByLabelSelector...)
-
 	return labelSelectors, nil
 }
