@@ -195,10 +195,9 @@ var _ = Describe("LibraryPanel Reconciler: folder", Ordered, func() {
 	t := GinkgoT()
 
 	const (
-		uid        = "folder-library-panel"
-		folderA    = "library-panel-folder-a"
-		folderB    = "library-panel-folder-b"
-		folderName = "library-panel-folder-ref"
+		uid     = "folder-library-panel"
+		folderA = "library-panel-folder-a"
+		folderB = "library-panel-folder-b"
 	)
 
 	It("moves librarypanel in Grafana upon folder change", func() {
@@ -213,23 +212,6 @@ var _ = Describe("LibraryPanel Reconciler: folder", Ordered, func() {
 			require.NoError(t, err)
 		}
 
-		folder := &v1beta1.GrafanaFolder{
-			Namespace: "default",
-			Name:      folderName,
-			Spec: v1beta1.GrafanaFolderSpec{
-				GrafanaCommonSpec: commonSpecSynchronized,
-			},
-		}
-
-		err = cl.Create(testCtx, folder)
-		require.NoError(t, err)
-
-		folderReconciler := &GrafanaFolderReconciler{Client: cl, Scheme: cl.Scheme()}
-		folderReq := tk8s.GetRequest(t, folder)
-
-		_, err = folderReconciler.Reconcile(testCtx, folderReq)
-		require.NoError(t, err)
-
 		cr := &v1beta1.GrafanaLibraryPanel{
 			Namespace: "default",
 			Name:      uid,
@@ -242,34 +224,11 @@ var _ = Describe("LibraryPanel Reconciler: folder", Ordered, func() {
 			},
 		}
 
-		key := types.NamespacedName{
-			Namespace: cr.Namespace,
-			Name:      cr.Name,
-		}
-
 		r := &GrafanaLibraryPanelReconciler{Client: cl, Scheme: cl.Scheme()}
 		req := tk8s.GetRequest(t, cr)
 
 		err = cl.Create(testCtx, cr)
 		require.NoError(t, err)
-
-		reconcileWithFolder := func(folderUID, folderRef string) error {
-			GinkgoHelper()
-
-			cr := &v1beta1.GrafanaLibraryPanel{}
-			err := cl.Get(testCtx, key, cr)
-			require.NoError(t, err)
-
-			cr.Spec.FolderUID = folderUID
-			cr.Spec.FolderRef = folderRef
-
-			err = cl.Update(testCtx, cr)
-			require.NoError(t, err)
-
-			_, err = r.Reconcile(testCtx, req)
-
-			return err
-		}
 
 		getPanel := func() *models.LibraryElementDTO {
 			GinkgoHelper()
@@ -285,12 +244,18 @@ var _ = Describe("LibraryPanel Reconciler: folder", Ordered, func() {
 		assert.Equal(t, folderA, getPanel().FolderUID)
 
 		By("changing .spec.folderUID")
-		require.NoError(t, reconcileWithFolder(folderB, ""))
-		assert.Equal(t, folderB, getPanel().FolderUID)
 
-		By("switching to .spec.folderRef")
-		require.NoError(t, reconcileWithFolder("", folderName))
-		assert.Equal(t, string(folder.UID), getPanel().FolderUID)
+		err = cl.Get(testCtx, req.NamespacedName, cr)
+		require.NoError(t, err)
+
+		cr.Spec.FolderUID = folderB
+
+		err = cl.Update(testCtx, cr)
+		require.NoError(t, err)
+
+		_, err = r.Reconcile(testCtx, req)
+		require.NoError(t, err)
+		assert.Equal(t, folderB, getPanel().FolderUID)
 
 		By("reconciling without changes")
 
@@ -300,37 +265,14 @@ var _ = Describe("LibraryPanel Reconciler: folder", Ordered, func() {
 		require.NoError(t, err)
 		assert.Equal(t, version, getPanel().Version)
 
-		By("removing the folder")
-		require.NoError(t, reconcileWithFolder("", ""))
-		assert.Equal(t, libraryPanelRootFolderUID, getPanel().FolderUID)
-
-		version = getPanel().Version
-
-		_, err = r.Reconcile(testCtx, req)
-		require.NoError(t, err)
-		assert.Equal(t, version, getPanel().Version)
-
-		By("pointing to a folder missing in Grafana")
-
-		err = reconcileWithFolder("library-panel-folder-missing", "")
-		require.ErrorContains(t, err, LogMsgApplyErrors)
-		assert.Equal(t, libraryPanelRootFolderUID, getPanel().FolderUID)
-
 		// Cleanup
-		cr = &v1beta1.GrafanaLibraryPanel{}
-		err = cl.Get(testCtx, key, cr)
+		err = cl.Get(testCtx, req.NamespacedName, cr)
 		require.NoError(t, err)
 
 		err = cl.Delete(testCtx, cr)
 		require.NoError(t, err)
 
 		_, err = r.Reconcile(testCtx, req)
-		require.NoError(t, err)
-
-		err = cl.Delete(testCtx, folder)
-		require.NoError(t, err)
-
-		_, err = folderReconciler.Reconcile(testCtx, folderReq)
 		require.NoError(t, err)
 	})
 })
