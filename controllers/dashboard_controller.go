@@ -29,6 +29,7 @@ import (
 	genapi "github.com/grafana/grafana-openapi-client-go/client"
 	"github.com/grafana/grafana-openapi-client-go/client/dashboards"
 	"github.com/grafana/grafana-openapi-client-go/client/folders"
+	"github.com/grafana/grafana-openapi-client-go/client/library_elements"
 	"github.com/grafana/grafana-openapi-client-go/client/search"
 	"github.com/grafana/grafana-openapi-client-go/models"
 	"github.com/grafana/grafana-operator/v5/api/v1beta1"
@@ -364,7 +365,7 @@ func (r *GrafanaDashboardReconciler) finalize(ctx context.Context, cr *v1beta1.G
 				switch resp.StatusCode {
 				case http.StatusOK:
 					log.Info("unused folder successfully removed")
-				case 432:
+				case http.StatusLocked:
 					log.Info("folder still in use by other dashboards, libraryPanels, or alertrules")
 				}
 			}
@@ -830,15 +831,37 @@ func (r *GrafanaDashboardReconciler) DeleteFolderIfEmpty(gClient *genapi.Grafana
 		}, err
 	}
 
+	inUse := http.Response{
+		Status:     "resource is still in use",
+		StatusCode: http.StatusLocked,
+	}
+
 	if len(results.GetPayload()) > 0 {
+		return inUse, nil
+	}
+
+	// Grafana removes library panels not connected to a dashboard together with their folder
+	libraryParams := library_elements.NewGetLibraryElementsParams().WithFolderFilterUIDs(&folderUID).WithPerPage(new(int64(1)))
+
+	libraryElements, err := gClient.LibraryElements.GetLibraryElements(libraryParams)
+	if err != nil {
 		return http.Response{
-			Status:     "resource is still in use",
-			StatusCode: http.StatusLocked,
+			Status:     "internal grafana client error getting library elements",
+			StatusCode: http.StatusInternalServerError,
 		}, err
+	}
+
+	if payload := libraryElements.GetPayload(); payload != nil && payload.Result != nil && payload.Result.TotalCount > 0 {
+		return inUse, nil
 	}
 
 	deleteParams := folders.NewDeleteFolderParams().WithFolderUID(folderUID)
 	if _, err = gClient.Folders.DeleteFolder(deleteParams); err != nil { //nolint:errcheck
+		// Grafana rejects deleting a folder containing alert rules with 400
+		if IsErrorType[*folders.DeleteFolderBadRequest](err) {
+			return inUse, nil
+		}
+
 		if IsNotErrorType[*folders.DeleteFolderNotFound](err) {
 			return http.Response{
 				Status:     "internal grafana client error deleting grafana folder",
