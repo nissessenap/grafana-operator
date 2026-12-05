@@ -17,7 +17,9 @@ limitations under the License.
 package controllers
 
 import (
+	"encoding/json"
 	"fmt"
+	"math"
 	"net/http/httptest"
 	"testing"
 	"time"
@@ -715,6 +717,104 @@ func TestGrafanaDashboardReconcilerMatchesStateInGrafana(t *testing.T) {
 
 		got, err := r.matchesStateInGrafana(true, dash1, dash2)
 		require.ErrorContains(t, err, "remote dashboard is not a valid object")
+
+		assert.False(t, got)
+	})
+}
+
+func TestGrafanaDashboardReconcilerMatchesStateInGrafanaAfterPatch(t *testing.T) {
+	const original = `{"uid":"myuid","title":"title","schemaVersion":39,"panels":[{"id":1,"gridPos":{"h":8.5}}]}`
+
+	tests := []struct {
+		name   string
+		patch  string
+		remote string
+		want   bool
+	}{
+		{
+			name:  "integer literal",
+			patch: `.schemaVersion = 40`,
+			want:  true,
+		},
+		{
+			name:  "integer arithmetic",
+			patch: `.schemaVersion = (.panels | length) + 1`,
+			want:  true,
+		},
+		{
+			name:  "nested integer literal",
+			patch: `.panels[0].gridPos.h = 4`,
+			want:  true,
+		},
+		{
+			name:  "integer beyond int64",
+			patch: `.schemaVersion = 10000000000000000000000`,
+			want:  true,
+		},
+		{
+			name:   "remote drift on patched number",
+			patch:  `.schemaVersion = 40`,
+			remote: `{"uid":"myuid","title":"title","schemaVersion":41,"panels":[{"id":1,"gridPos":{"h":8.5}}]}`,
+			want:   false,
+		},
+		{
+			name:   "remote holds number as string",
+			patch:  `.schemaVersion = 40`,
+			remote: `{"uid":"myuid","title":"title","schemaVersion":"40","panels":[{"id":1,"gridPos":{"h":8.5}}]}`,
+			want:   false,
+		},
+		{
+			name:   "remote is missing patched key",
+			patch:  `.schemaVersion = 40`,
+			remote: `{"uid":"myuid","title":"title","panels":[{"id":1,"gridPos":{"h":8.5}}]}`,
+			want:   false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var model map[string]any
+			require.NoError(t, json.Unmarshal([]byte(original), &model))
+
+			patches, err := ParsePatches(&v1beta1.Patch{Scripts: []string{tt.patch}})
+			require.NoError(t, err)
+
+			model, err = ApplyPatch(patches, model, nil)
+			require.NoError(t, err)
+
+			// Without drift, Grafana returns what was posted
+			remote := []byte(tt.remote)
+			if tt.remote == "" {
+				remote, err = json.Marshal(model)
+				require.NoError(t, err)
+			}
+
+			var remoteModel map[string]any
+			require.NoError(t, json.Unmarshal(remote, &remoteModel))
+
+			r := &GrafanaDashboardReconciler{}
+
+			got, err := r.matchesStateInGrafana(true, model, &dashboards.GetDashboardByUIDOK{
+				Payload: &models.DashboardFullWithMeta{Dashboard: remoteModel},
+			})
+			require.NoError(t, err)
+
+			assert.Equal(t, tt.want, got)
+		})
+	}
+
+	t.Run("model that cannot be encoded", func(t *testing.T) {
+		model := map[string]any{"schemaVersion": math.NaN()}
+		remote := &dashboards.GetDashboardByUIDOK{
+			Payload: &models.DashboardFullWithMeta{
+				Dashboard: map[string]any{"schemaVersion": 39.0},
+			},
+		}
+
+		r := &GrafanaDashboardReconciler{}
+
+		got, err := r.matchesStateInGrafana(true, model, remote)
+		require.NoError(t, err)
 
 		assert.False(t, got)
 	})
