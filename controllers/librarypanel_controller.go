@@ -234,7 +234,9 @@ func (r *GrafanaLibraryPanelReconciler) reconcileWithInstance(ctx context.Contex
 	}
 
 	// handle content caching
-	if content.HasChanged(cr, hash) {
+	folderChanged := folderUID != "" && folderUID != resp.Payload.Result.FolderUID
+
+	if content.HasChanged(cr, hash) || folderChanged {
 		_, err = gClient.LibraryElements.UpdateLibraryElement(uid, &models.PatchLibraryElementCommand{ //nolint:errcheck
 			FolderUID: folderUID,
 			Kind:      int64(libraryElementTypePanel),
