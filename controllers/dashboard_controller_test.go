@@ -18,12 +18,16 @@ package controllers
 
 import (
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
 	"uuid"
 
+	"github.com/go-openapi/strfmt"
+	genapi "github.com/grafana/grafana-openapi-client-go/client"
 	"github.com/grafana/grafana-openapi-client-go/client/dashboards"
+	"github.com/grafana/grafana-openapi-client-go/client/provisioning"
 	"github.com/grafana/grafana-openapi-client-go/models"
 	"github.com/grafana/grafana-operator/v5/api/v1beta1"
 	grafanaclient "github.com/grafana/grafana-operator/v5/controllers/client"
@@ -31,6 +35,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
@@ -848,4 +853,247 @@ func TestGrafanaDashboardReconcilerPublicDashboardMatchesStateInGrafana(t *testi
 		assert.False(t, matches)
 		assert.True(t, recreate)
 	})
+}
+
+var _ = Describe("Dashboard Reconciler: auto-created folder cleanup", func() {
+	t := GinkgoT()
+
+	tests := []struct {
+		name string
+		// populate adds content other than dashboards to the folder
+		populate   func(gClient *genapi.GrafanaHTTPAPI, folderUID string)
+		wantFolder bool
+	}{
+		{
+			name:       "removes the folder when it is empty",
+			populate:   func(*genapi.GrafanaHTTPAPI, string) {},
+			wantFolder: false,
+		},
+		{
+			name: "keeps a folder containing a library panel",
+			populate: func(gClient *genapi.GrafanaHTTPAPI, folderUID string) {
+				_, err := gClient.LibraryElements.CreateLibraryElement(&models.CreateLibraryElementCommand{ //nolint:errcheck
+					FolderUID: folderUID,
+					Kind:      int64(libraryElementTypePanel),
+					Model:     map[string]any{"type": "text", "title": "panel"},
+					Name:      "panel-in-" + folderUID,
+				})
+				require.NoError(t, err)
+			},
+			wantFolder: true,
+		},
+		{
+			name: "keeps a folder containing an alert rule",
+			populate: func(gClient *genapi.GrafanaHTTPAPI, folderUID string) {
+				rule := &models.ProvisionedAlertRule{
+					Title:        new("rule-in-" + folderUID),
+					RuleGroup:    new("group"),
+					FolderUID:    &folderUID,
+					OrgID:        new(int64(1)),
+					Condition:    new("A"),
+					ExecErrState: new("KeepLast"),
+					NoDataState:  new("OK"),
+					For:          new(strfmt.Duration(time.Minute)),
+					Data: []*models.AlertQuery{
+						{
+							RefID:         "A",
+							DatasourceUID: "__expr__",
+							Model:         map[string]any{"type": "math", "expression": "1"},
+						},
+					},
+				}
+
+				_, err := gClient.Provisioning.PostAlertRule(provisioning.NewPostAlertRuleParams().WithBody(rule)) //nolint:errcheck
+				require.NoError(t, err)
+			},
+			wantFolder: true,
+		},
+	}
+
+	for i, tt := range tests {
+		It(tt.name, func() {
+			gClient, err := grafanaclient.NewGeneratedGrafanaClient(testCtx, cl, externalGrafanaCr)
+			require.NoError(t, err)
+
+			name := fmt.Sprintf("folder-cleanup-%d", i)
+
+			cr := &v1beta1.GrafanaDashboard{
+				Namespace: "default",
+				Name:      name,
+				Spec: v1beta1.GrafanaDashboardSpec{
+					GrafanaCommonSpec: v1beta1.GrafanaCommonSpec{
+						InstanceSelector: &metav1.LabelSelector{
+							MatchLabels: externalGrafanaCr.GetLabels(),
+						},
+					},
+					GrafanaContentSpec: v1beta1.GrafanaContentSpec{
+						CustomUID: name,
+						JSON:      `{ "title": "title", "links": [] }`,
+					},
+					FolderTitle: name,
+				},
+			}
+
+			r := &GrafanaDashboardReconciler{Client: cl, Scheme: cl.Scheme()}
+			req := tk8s.GetRequest(t, cr)
+
+			err = cl.Create(testCtx, cr)
+			require.NoError(t, err)
+
+			_, err = r.Reconcile(testCtx, req)
+			require.NoError(t, err)
+
+			exists, folderUID, err := r.GetFolderUID(gClient, name)
+			require.NoError(t, err)
+			require.True(t, exists)
+
+			tt.populate(gClient, folderUID)
+
+			err = cl.Delete(testCtx, cr)
+			require.NoError(t, err)
+
+			_, err = r.Reconcile(testCtx, req)
+			require.NoError(t, err)
+
+			err = cl.Get(testCtx, req.NamespacedName, cr)
+			assert.True(t, apierrors.IsNotFound(err), "finalizer was not removed: %v", err)
+
+			exists, _, err = r.GetFolderUID(gClient, name)
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantFolder, exists)
+		})
+	}
+})
+
+func TestGrafanaDashboardReconcilerDeleteFolderIfEmpty(t *testing.T) {
+	const (
+		noDashboards    = `[]`
+		noLibraryPanels = `{"result":{"totalCount":0,"elements":[]}}`
+	)
+
+	tests := []struct {
+		name          string
+		search        string
+		libraryPanels string
+		libraryStatus int
+		deleteStatus  int
+		wantStatus    int
+		wantDelete    bool
+		wantErr       bool
+	}{
+		{
+			name:          "empty folder is deleted",
+			search:        noDashboards,
+			libraryPanels: noLibraryPanels,
+			deleteStatus:  http.StatusOK,
+			wantStatus:    http.StatusOK,
+			wantDelete:    true,
+		},
+		{
+			name:       "folder with dashboards is kept",
+			search:     `[{"uid":"dash","title":"dash","type":"dash-db"}]`,
+			wantStatus: http.StatusLocked,
+		},
+		{
+			name:          "folder with library panels is kept",
+			search:        noDashboards,
+			libraryPanels: `{"result":{"totalCount":2,"elements":[{"uid":"panel"}]}}`,
+			wantStatus:    http.StatusLocked,
+		},
+		{
+			name:          "listing library panels fails",
+			search:        noDashboards,
+			libraryStatus: http.StatusInternalServerError,
+			wantStatus:    http.StatusInternalServerError,
+			wantErr:       true,
+		},
+		{
+			name:          "folder rejected as not empty is kept",
+			search:        noDashboards,
+			libraryPanels: noLibraryPanels,
+			deleteStatus:  http.StatusBadRequest,
+			wantStatus:    http.StatusLocked,
+			wantDelete:    true,
+		},
+		{
+			name:          "folder already gone",
+			search:        noDashboards,
+			libraryPanels: noLibraryPanels,
+			deleteStatus:  http.StatusNotFound,
+			wantStatus:    http.StatusOK,
+			wantDelete:    true,
+		},
+		{
+			name:          "forbidden delete fails",
+			search:        noDashboards,
+			libraryPanels: noLibraryPanels,
+			deleteStatus:  http.StatusForbidden,
+			wantStatus:    http.StatusInternalServerError,
+			wantDelete:    true,
+			wantErr:       true,
+		},
+		{
+			name:          "server error on delete fails",
+			search:        noDashboards,
+			libraryPanels: noLibraryPanels,
+			deleteStatus:  http.StatusInternalServerError,
+			wantStatus:    http.StatusInternalServerError,
+			wantDelete:    true,
+			wantErr:       true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			deleteCalled := false
+
+			respond := func(w http.ResponseWriter, status int, body string) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(status)
+				fmt.Fprint(w, body)
+			}
+
+			mux := http.NewServeMux()
+			mux.HandleFunc("GET /api/search", func(w http.ResponseWriter, _ *http.Request) {
+				respond(w, http.StatusOK, tt.search)
+			})
+			mux.HandleFunc("GET /api/library-elements", func(w http.ResponseWriter, req *http.Request) {
+				assert.Equal(t, "folder", req.URL.Query().Get("folderFilterUIDs"))
+
+				if tt.libraryStatus != 0 {
+					respond(w, tt.libraryStatus, `{"message":"failed"}`)
+					return
+				}
+
+				respond(w, http.StatusOK, tt.libraryPanels)
+			})
+			mux.HandleFunc("DELETE /api/folders/folder", func(w http.ResponseWriter, req *http.Request) {
+				deleteCalled = true
+
+				assert.Empty(t, req.URL.Query().Get("forceDeleteRules"))
+				respond(w, tt.deleteStatus, `{"message":"response"}`)
+			})
+
+			ts := httptest.NewServer(mux)
+			defer ts.Close()
+
+			gClient := genapi.NewHTTPClientWithConfig(nil, &genapi.TransportConfig{
+				Host:     ts.Listener.Addr().String(),
+				BasePath: "/api",
+				Schemes:  []string{"http"},
+			})
+
+			r := &GrafanaDashboardReconciler{}
+
+			got, err := r.DeleteFolderIfEmpty(gClient, "folder")
+			if tt.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+
+			assert.Equal(t, tt.wantStatus, got.StatusCode)
+			assert.Equal(t, tt.wantDelete, deleteCalled)
+		})
+	}
 }
