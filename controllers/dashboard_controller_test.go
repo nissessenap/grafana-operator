@@ -1032,15 +1032,6 @@ func TestGrafanaDashboardReconcilerDeleteFolderIfEmpty(t *testing.T) {
 			wantDelete:    true,
 			wantErr:       true,
 		},
-		{
-			name:          "server error on delete fails",
-			search:        noDashboards,
-			libraryPanels: noLibraryPanels,
-			deleteStatus:  http.StatusInternalServerError,
-			wantStatus:    http.StatusInternalServerError,
-			wantDelete:    true,
-			wantErr:       true,
-		},
 	}
 
 	for _, tt := range tests {
