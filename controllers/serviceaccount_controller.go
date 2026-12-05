@@ -67,6 +67,8 @@ import (
 	"github.com/grafana/grafana-operator/v5/controllers/resources"
 )
 
+var errGrafanaNotReady = errors.New("grafana instance is not ready")
+
 const (
 	conditionServiceAccountSynchronized = "ServiceAccountSynchronized"
 )
@@ -142,6 +144,14 @@ func (r *GrafanaServiceAccountReconciler) Reconcile(ctx context.Context, req ctr
 	meta.RemoveStatusCondition(&cr.Status.Conditions, conditionServiceAccountSynchronized)
 
 	grafana, err := r.lookupGrafana(ctx, cr)
+	if errors.Is(err, errGrafanaNotReady) {
+		setNoMatchingInstancesCondition(&cr.Status.Conditions, cr.Generation, err)
+		meta.RemoveStatusCondition(&cr.Status.Conditions, conditionContactPointSynchronized)
+		log.Info(LogMsgNoMatchingInstances, "reason", err.Error())
+
+		return ctrl.Result{RequeueAfter: r.Cfg.requeueAfter(cr.Spec.ResyncPeriod)}, nil
+	}
+
 	if err != nil {
 		setNoMatchingInstancesCondition(&cr.Status.Conditions, cr.Generation, err)
 		meta.RemoveStatusCondition(&cr.Status.Conditions, conditionContactPointSynchronized)
@@ -264,8 +274,8 @@ func (r *GrafanaServiceAccountReconciler) lookupGrafana(
 	}
 
 	// Check if Grafana instance is ready
-	if grafana.Status.Stage != v1beta1.OperatorStageComplete || grafana.Status.StageStatus != v1beta1.OperatorStageResultSuccess {
-		return nil, fmt.Errorf("Grafana instance %q is not ready (stage: %q, status: %q)", cr.Spec.InstanceName, grafana.Status.Stage, grafana.Status.StageStatus) //nolint:staticcheck
+	if !isGrafanaReady(&grafana) {
+		return nil, fmt.Errorf("%w: %q (stage: %q, status: %q)", errGrafanaNotReady, cr.Spec.InstanceName, grafana.Status.Stage, grafana.Status.StageStatus)
 	}
 
 	return &grafana, nil

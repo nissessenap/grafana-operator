@@ -26,6 +26,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -204,5 +205,6 @@ func (r *GrafanaNotificationTemplateReconciler) SetupWithManager(mgr ctrl.Manage
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&v1beta1.GrafanaNotificationTemplate{}, builder.WithPredicates(ignoreStatusUpdates())).
 		Watches(&v1beta1.Grafana{}, enqueueAllOf(mgr.GetClient(), &v1beta1.GrafanaNotificationTemplate{}), builder.WithPredicates(grafanaBecameSelectable())).
+		WithOptions(controller.Options{RateLimiter: defaultRateLimiter()}).
 		Complete(r)
 }

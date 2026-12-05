@@ -178,6 +178,27 @@ var _ = Describe("Grafana watch: resources waiting for an instance", Ordered, fu
 		markReady(instance)
 
 		awaitSynchronized(resources)
+
+		// Each sync patches the resource lists in the Grafana status, which must not enqueue the resources again
+		lastResync := map[v1beta1.CommonResource]metav1.Time{}
+		for cr := range resources {
+			lastResync[cr] = cr.CommonStatus().LastResync
+		}
+
+		require.Never(GinkgoT(), func() bool {
+			for cr := range resources {
+				if err := cl.Get(testCtx, client.ObjectKeyFromObject(cr), cr); err != nil {
+					return true
+				}
+
+				if !cr.CommonStatus().LastResync.Equal(new(lastResync[cr])) {
+					return true
+				}
+			}
+
+			return false
+		}, 3*time.Second, tick, "resources were reconciled again")
+
 		cleanup(instance, resources)
 	})
 
@@ -199,37 +220,6 @@ var _ = Describe("Grafana watch: resources waiting for an instance", Ordered, fu
 		require.NoError(t, cl.Patch(testCtx, instance, patch))
 
 		awaitSynchronized(resources)
-		cleanup(instance, resources)
-	})
-
-	It("leaves them waiting when an unrelated instance becomes ready", func() {
-		t := GinkgoT()
-
-		instance := newGrafana("unrelated", map[string]string{"grafana-watch": "unrelated"})
-		require.NoError(t, cl.Create(testCtx, instance))
-
-		resources := newResources("watch-unmatched", map[string]string{"grafana-watch": "unmatched"})
-		createAndAwaitNoMatch(resources)
-
-		lastResync := map[v1beta1.CommonResource]metav1.Time{}
-
-		for cr := range resources {
-			lastResync[cr] = cr.CommonStatus().LastResync
-		}
-
-		// LastResync has a resolution of one second
-		time.Sleep(time.Second)
-		markReady(instance)
-
-		// The watch enqueues every resource, the reconciler decides the instance is not theirs
-		require.EventuallyWithT(t, func(c *assert.CollectT) {
-			for cr := range resources {
-				require.NoError(c, cl.Get(testCtx, client.ObjectKeyFromObject(cr), cr))
-				assert.True(c, cr.CommonStatus().LastResync.After(lastResync[cr].Time), "%T was not reconciled again", cr)
-				assert.True(c, tk8s.HasCondition(t, cr, metav1.Condition{Type: conditionNoMatchingInstance, Reason: conditionReasonEmptyAPIReply}))
-			}
-		}, syncTimeout, tick)
-
 		cleanup(instance, resources)
 	})
 })

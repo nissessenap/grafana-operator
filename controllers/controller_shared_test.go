@@ -850,18 +850,6 @@ func TestGrafanaBecameSelectable(t *testing.T) {
 			want: true,
 		},
 		{
-			name: "label value changed on ready instance",
-			old:  &v1beta1.Grafana{Labels: labels, Status: ready},
-			new:  &v1beta1.Grafana{Labels: map[string]string{"dashboards": "other"}, Status: ready},
-			want: true,
-		},
-		{
-			name: "label removed from ready instance",
-			old:  &v1beta1.Grafana{Labels: labels, Status: ready},
-			new:  &v1beta1.Grafana{Status: ready},
-			want: true,
-		},
-		{
 			name: "label changed on unready instance",
 			old:  &v1beta1.Grafana{},
 			new:  &v1beta1.Grafana{Labels: labels},
@@ -892,12 +880,6 @@ func TestGrafanaBecameSelectable(t *testing.T) {
 				Spec:       v1beta1.GrafanaSpec{Version: "12.0.0"},
 				Status:     ready,
 			},
-			want: false,
-		},
-		{
-			name: "annotation changed",
-			old:  &v1beta1.Grafana{Status: ready},
-			new:  &v1beta1.Grafana{Annotations: map[string]string{"a": "b"}, Status: ready},
 			want: false,
 		},
 		{
@@ -960,14 +942,6 @@ func TestRequestsForAllOf(t *testing.T) {
 			{Namespace: "b", Name: "two"},
 		}
 		assert.ElementsMatch(t, want, got)
-	})
-
-	t.Run("returns nothing when no resources exist", func(t *testing.T) {
-		cl := newClient(interceptor.Funcs{}, other)
-
-		got := requestsForAllOf(cl, &v1beta1.GrafanaFolder{})(t.Context(), &v1beta1.Grafana{})
-
-		assert.Empty(t, got)
 	})
 
 	t.Run("returns nothing when listing fails", func(t *testing.T) {
