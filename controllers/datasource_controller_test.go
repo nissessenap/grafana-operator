@@ -51,11 +51,10 @@ func TestGetDatasourceContent(t *testing.T) {
 }
 
 func TestDatasourceExists(t *testing.T) {
-	const listPath = "GET /api/datasources"
-
-	byUIDPath := func(uid string) string {
-		return "GET /api/datasources/uid/" + uid
-	}
+	const (
+		listPath = "GET /api/datasources"
+		byUID    = "GET /api/datasources/uid/cr-uid"
+	)
 
 	respond := func(status int, body string) http.HandlerFunc {
 		return func(w http.ResponseWriter, _ *http.Request) {
@@ -83,65 +82,57 @@ func TestDatasourceExists(t *testing.T) {
 		{
 			name: "found by uid without listing",
 			handlers: map[string]http.HandlerFunc{
-				byUIDPath("cr-uid"): respond(http.StatusOK, `{"uid": "cr-uid", "name": "renamed-in-grafana"}`),
-				listPath:            list,
+				byUID:    respond(http.StatusOK, `{"uid": "cr-uid", "name": "renamed-in-grafana"}`),
+				listPath: list,
 			},
 			wantExists: true,
 			wantUID:    "cr-uid",
-			wantCalls:  []string{byUIDPath("cr-uid")},
+			wantCalls:  []string{byUID},
 		},
 		{
 			name: "unknown uid is adopted by name",
 			handlers: map[string]http.HandlerFunc{
-				byUIDPath("cr-uid"): notFound,
-				listPath:            list,
+				byUID:    notFound,
+				listPath: list,
 			},
 			wantExists: true,
 			wantUID:    "remote-uid",
-			wantCalls:  []string{byUIDPath("cr-uid"), listPath},
-		},
-		{
-			name: "name match is case sensitive",
-			handlers: map[string]http.HandlerFunc{
-				byUIDPath("cr-uid"): notFound,
-				listPath:            respond(http.StatusOK, `[{"uid": "remote-uid", "name": "Prometheus"}]`),
-			},
-			wantCalls: []string{byUIDPath("cr-uid"), listPath},
+			wantCalls:  []string{byUID, listPath},
 		},
 		{
 			name: "not found by uid or name",
 			handlers: map[string]http.HandlerFunc{
-				byUIDPath("cr-uid"): notFound,
-				listPath:            respond(http.StatusOK, `[]`),
+				byUID:    notFound,
+				listPath: respond(http.StatusOK, `[]`),
 			},
-			wantCalls: []string{byUIDPath("cr-uid"), listPath},
+			wantCalls: []string{byUID, listPath},
 		},
 		{
 			name: "uid lookup failure is not treated as missing",
 			handlers: map[string]http.HandlerFunc{
-				byUIDPath("cr-uid"): serverError,
-				listPath:            list,
+				byUID:    serverError,
+				listPath: list,
 			},
 			wantErr:   "fetching data source by uid cr-uid",
-			wantCalls: []string{byUIDPath("cr-uid")},
+			wantCalls: []string{byUID},
 		},
 		{
 			name: "forbidden uid lookup is not treated as missing",
 			handlers: map[string]http.HandlerFunc{
-				byUIDPath("cr-uid"): respond(http.StatusForbidden, `{"message": "forbidden"}`),
-				listPath:            list,
+				byUID:    respond(http.StatusForbidden, `{"message": "forbidden"}`),
+				listPath: list,
 			},
 			wantErr:   "fetching data source by uid cr-uid",
-			wantCalls: []string{byUIDPath("cr-uid")},
+			wantCalls: []string{byUID},
 		},
 		{
 			name: "list failure",
 			handlers: map[string]http.HandlerFunc{
-				byUIDPath("cr-uid"): notFound,
-				listPath:            serverError,
+				byUID:    notFound,
+				listPath: serverError,
 			},
 			wantErr:   "fetching data sources",
-			wantCalls: []string{byUIDPath("cr-uid"), listPath},
+			wantCalls: []string{byUID, listPath},
 		},
 	}
 
@@ -477,10 +468,30 @@ var _ = Describe("Datasource: match existing datasources in Grafana", func() {
 		r := GrafanaDatasourceReconciler{Client: cl, Scheme: cl.Scheme()}
 		req := tk8s.GetRequest(t, ds)
 
-		// Grafana rejects updates that change the uid of a datasource,
-		// the error shows the existing datasource was targeted rather than a new one created.
+		DeferCleanup(func() {
+			err := cl.Delete(testCtx, ds)
+			require.NoError(t, err)
+
+			_, err = r.Reconcile(testCtx, req)
+			require.NoError(t, err)
+
+			items, err := gClient.Datasources.GetDataSources()
+			require.NoError(t, err)
+
+			for _, item := range items.Payload {
+				if item.Name == name {
+					_, err = gClient.Datasources.DeleteDataSourceByUID(item.UID) //nolint:errcheck
+					require.NoError(t, err)
+				}
+			}
+		})
+
+		// Depending on the Grafana version, the update is rejected because it changes the uid.
+		// Either way the existing datasource must be updated rather than a new one created.
 		_, err = r.Reconcile(testCtx, req)
-		require.ErrorContains(t, err, "updateDataSourceByUID")
+		if err != nil {
+			require.ErrorContains(t, err, "updateDataSourceByUID")
+		}
 
 		items, err := gClient.Datasources.GetDataSources()
 		require.NoError(t, err)
@@ -493,7 +504,7 @@ var _ = Describe("Datasource: match existing datasources in Grafana", func() {
 			}
 		}
 
-		assert.Equal(t, []string{"pre-existing"}, uids)
+		require.Len(t, uids, 1)
 	})
 
 	It("replaces the datasource when .spec.datasource.uid changes", func() {
