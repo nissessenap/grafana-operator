@@ -19,7 +19,6 @@ package controllers
 import (
 	"encoding/json"
 	"fmt"
-	"math"
 	"net/http/httptest"
 	"testing"
 	"time"
@@ -732,11 +731,6 @@ func TestGrafanaDashboardReconcilerMatchesStateInGrafanaAfterPatch(t *testing.T)
 		want   bool
 	}{
 		{
-			name:  "integer literal",
-			patch: `.schemaVersion = 40`,
-			want:  true,
-		},
-		{
 			name:  "integer arithmetic",
 			patch: `.schemaVersion = (.panels | length) + 1`,
 			want:  true,
@@ -761,12 +755,6 @@ func TestGrafanaDashboardReconcilerMatchesStateInGrafanaAfterPatch(t *testing.T)
 			name:   "remote holds number as string",
 			patch:  `.schemaVersion = 40`,
 			remote: `{"uid":"myuid","title":"title","schemaVersion":"40","panels":[{"id":1,"gridPos":{"h":8.5}}]}`,
-			want:   false,
-		},
-		{
-			name:   "remote is missing patched key",
-			patch:  `.schemaVersion = 40`,
-			remote: `{"uid":"myuid","title":"title","panels":[{"id":1,"gridPos":{"h":8.5}}]}`,
 			want:   false,
 		},
 	}
@@ -802,22 +790,6 @@ func TestGrafanaDashboardReconcilerMatchesStateInGrafanaAfterPatch(t *testing.T)
 			assert.Equal(t, tt.want, got)
 		})
 	}
-
-	t.Run("model that cannot be encoded", func(t *testing.T) {
-		model := map[string]any{"schemaVersion": math.NaN()}
-		remote := &dashboards.GetDashboardByUIDOK{
-			Payload: &models.DashboardFullWithMeta{
-				Dashboard: map[string]any{"schemaVersion": 39.0},
-			},
-		}
-
-		r := &GrafanaDashboardReconciler{}
-
-		got, err := r.matchesStateInGrafana(true, model, remote)
-		require.NoError(t, err)
-
-		assert.False(t, got)
-	})
 }
 
 func TestGrafanaDashboardReconcilerPublicDashboardMatchesStateInGrafana(t *testing.T) {

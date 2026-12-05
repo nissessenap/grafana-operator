@@ -19,6 +19,7 @@ package controllers
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"reflect"
 
@@ -389,11 +390,11 @@ func (r *GrafanaAlertRuleGroupReconciler) finalize(ctx context.Context, cr *v1be
 
 	folderUID, err := getFolderUID(ctx, r.Client, cr)
 	if err != nil {
-		if !apierrors.IsNotFound(err) {
+		if !apierrors.IsNotFound(err) && !errors.Is(err, errFolderUIDMismatch) {
 			return fmt.Errorf("%s: %w", LogMsgResolvingFolderUID, err)
 		}
 
-		log.V(1).Info("Skipping Grafana finalize as folder no longer exists")
+		log.V(1).Info("Skipping Grafana finalize as folder cannot be resolved")
 
 		isCleanupInGrafanaRequired = false
 	}

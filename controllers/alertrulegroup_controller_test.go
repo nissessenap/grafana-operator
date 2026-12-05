@@ -444,8 +444,24 @@ func TestGrafanaAlertRuleGroupMatchesStateInGrafanaNormalizesEquivalentQueryMode
 func TestGrafanaAlertRuleGroupFinalizeFolderLookup(t *testing.T) {
 	errTransient := errors.New("etcdserver: request timed out")
 
+	mismatchedFolder := &v1beta1.GrafanaFolder{
+		Namespace: "default",
+		Name:      "test-folder",
+		Status: v1beta1.GrafanaFolderStatus{
+			GrafanaCommonStatus: v1beta1.GrafanaCommonStatus{
+				Conditions: []metav1.Condition{{
+					Type:    conditionFolderUIDMismatch,
+					Status:  metav1.ConditionTrue,
+					Reason:  "UIDMismatch",
+					Message: "uid was inferred",
+				}},
+			},
+		},
+	}
+
 	tests := []struct {
 		name      string
+		folder    *v1beta1.GrafanaFolder
 		folderErr error
 		wantErr   error
 	}{
@@ -455,7 +471,11 @@ func TestGrafanaAlertRuleGroupFinalizeFolderLookup(t *testing.T) {
 			wantErr:   errTransient,
 		},
 		{
-			name: "missing folder skips cleanup in Grafana",
+			name: "missing folder does not block finalize",
+		},
+		{
+			name:   "folder uid mismatch does not block finalize",
+			folder: mismatchedFolder,
 		},
 	}
 
@@ -464,8 +484,12 @@ func TestGrafanaAlertRuleGroupFinalizeFolderLookup(t *testing.T) {
 			s := runtime.NewScheme()
 			require.NoError(t, v1beta1.AddToScheme(s))
 
-			cl := fake.NewClientBuilder().
-				WithScheme(s).
+			builder := fake.NewClientBuilder().WithScheme(s)
+			if tt.folder != nil {
+				builder = builder.WithObjects(tt.folder)
+			}
+
+			cl := builder.
 				WithInterceptorFuncs(interceptor.Funcs{
 					Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 						if _, ok := obj.(*v1beta1.GrafanaFolder); ok && tt.folderErr != nil {
@@ -484,7 +508,7 @@ func TestGrafanaAlertRuleGroupFinalizeFolderLookup(t *testing.T) {
 					GrafanaCommonSpec: v1beta1.GrafanaCommonSpec{
 						InstanceSelector: &metav1.LabelSelector{},
 					},
-					FolderRef: "missing-folder",
+					FolderRef: "test-folder",
 				},
 			}
 
