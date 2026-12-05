@@ -253,6 +253,10 @@ func main() { //nolint:gocyclo
 		LeaderElection:         operatorConfig.EnableLeaderElection,
 		LeaderElectionID:       fmt.Sprintf("grafana-operator-%x", leHash.Sum(nil)),
 		PprofBindAddress:       operatorConfig.PprofAddr,
+		Cache: cache.Options{
+			// The operator never reads managedFields, don't keep them in memory
+			DefaultTransform: cache.TransformStripManagedFields(),
+		},
 		Controller: config.Controller{
 			MaxConcurrentReconciles: operatorConfig.MaxConcurrentReconciles,
 		},
