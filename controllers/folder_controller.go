@@ -183,8 +183,6 @@ func (r *GrafanaFolderReconciler) finalize(ctx context.Context, cr *v1beta1.Graf
 	log := logf.FromContext(ctx)
 	log.Info("Finalizing GrafanaFolder")
 
-	uid := cr.GetGrafanaUID()
-
 	instances, err := getScopedMatchingInstancesForFinalize(ctx, r.Client, cr)
 	if err != nil {
 		log.Error(err, LogMsgGettingInstances)
@@ -194,6 +192,12 @@ func (r *GrafanaFolderReconciler) finalize(ctx context.Context, cr *v1beta1.Graf
 	params := folders.NewDeleteFolderParams().WithForceDeleteRules(new(true))
 
 	for _, grafana := range instances {
+		// A folder matched by title is tracked with the UID assigned by Grafana, not the UID of the CR.
+		uid := cr.GetGrafanaUID()
+		if found, trackedUID := grafana.Status.Folders.Find(cr.Namespace, cr.Name); found {
+			uid = *trackedUID
+		}
+
 		gClient, err := grafanaclient.NewGeneratedGrafanaClient(ctx, r.Client, &grafana)
 		if err != nil {
 			return err
@@ -235,7 +239,7 @@ func (r *GrafanaFolderReconciler) onFolderCreated(ctx context.Context, grafana *
 	// Update when missing, the CR is updated or parentFolder has changed.
 	if exists && cr.Unchanged() && parentFolderUID == remoteParent {
 		log.V(1).Info("folder unchanged. skipping remaining requests")
-		return remoteUID, nil
+		return remoteUID, grafana.AddNamespacedResource(ctx, r.Client, cr, cr.NamespacedResource(remoteUID))
 	}
 
 	if exists {
