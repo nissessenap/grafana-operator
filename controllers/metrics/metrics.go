@@ -6,6 +6,8 @@ import (
 )
 
 const (
+	contentKind         = "kind"
+	contentResource     = "resource"
 	instanceName        = "instance_name"
 	instanceNamespace   = "instance_namespace"
 	method              = "method"
@@ -52,13 +54,13 @@ var (
 		Subsystem: "content",
 		Name:      requests,
 		Help:      "requests to fetch model contents from urls",
-	}, []string{"kind", "resource", method, status})
+	}, []string{contentKind, contentResource, method, status})
 
 	GrafanaComAPIRevisionRequests = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Namespace: namespace,
 		Name:      "revision_requests",
 		Help:      "requests to list content revisions on grafana.com",
-	}, []string{"kind", "resource", method, status})
+	}, []string{contentKind, contentResource, method, status})
 
 	InitialStatusSyncDuration = prometheus.NewGauge(prometheus.GaugeOpts{
 		Namespace: namespace,
@@ -76,4 +78,28 @@ func init() {
 	metrics.Registry.MustRegister(DashboardURLRequests)
 	metrics.Registry.MustRegister(ContentURLRequests)
 	metrics.Registry.MustRegister(InitialStatusSyncDuration)
+}
+
+// DeleteInstanceSeries drops every series labeled with the given Grafana instance.
+func DeleteInstanceSeries(namespace, name string) {
+	labels := prometheus.Labels{instanceNamespace: namespace, instanceName: name}
+
+	GrafanaReconciles.DeletePartialMatch(labels)
+	GrafanaFailedReconciles.DeletePartialMatch(labels)
+	GrafanaAPIRequests.DeletePartialMatch(labels)
+}
+
+// DeleteContentSeries drops every series labeled with the given content resource.
+func DeleteContentSeries(kind, namespace, name string) {
+	resource := ContentResourceLabel(namespace, name)
+	labels := prometheus.Labels{contentKind: kind, contentResource: resource}
+
+	ContentURLRequests.DeletePartialMatch(labels)
+	GrafanaComAPIRevisionRequests.DeletePartialMatch(labels)
+	DashboardURLRequests.DeletePartialMatch(prometheus.Labels{"dashboard": resource})
+}
+
+// ContentResourceLabel is the value identifying a content resource in metric labels.
+func ContentResourceLabel(namespace, name string) string {
+	return namespace + "/" + name
 }
