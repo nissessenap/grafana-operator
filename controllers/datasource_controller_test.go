@@ -16,7 +16,7 @@ import (
 )
 
 func TestGetDatasourceContent(t *testing.T) {
-	reconciler := &GrafanaDatasourceReconciler{
+	r := &GrafanaDatasourceReconciler{
 		Client: cl,
 	}
 
@@ -34,22 +34,51 @@ func TestGetDatasourceContent(t *testing.T) {
 			},
 		}
 
-		content, hash, err := reconciler.buildDatasourceModel(testCtx, cr)
+		content, hash, err := r.buildDatasourceModel(testCtx, cr)
 		got := content.SecureJSONData["httpHeaderValue1"]
 
 		require.NoError(t, err)
 		assert.NotEmpty(t, hash)
 		assert.Equal(t, want, got)
 	})
+
+	t.Run("cache config changes the hash", func(t *testing.T) {
+		cr := &v1beta1.GrafanaDatasource{
+			Spec: v1beta1.GrafanaDatasourceSpec{
+				Datasource: &v1beta1.GrafanaDatasourceInternal{
+					Name: "prometheus",
+					Type: "prometheus",
+				},
+			},
+		}
+
+		_, withoutCache, err := r.buildDatasourceModel(testCtx, cr)
+		require.NoError(t, err)
+
+		cr.Spec.Cache = &v1beta1.GrafanaDatasourceCache{
+			Enabled:      new(true),
+			TTLQueriesMs: 60000,
+		}
+
+		_, withCache, err := r.buildDatasourceModel(testCtx, cr)
+		require.NoError(t, err)
+		assert.NotEqual(t, withoutCache, withCache)
+
+		cr.Spec.Cache.TTLQueriesMs = 120000
+
+		_, withChangedTTL, err := r.buildDatasourceModel(testCtx, cr)
+		require.NoError(t, err)
+		assert.NotEqual(t, withCache, withChangedTTL)
+	})
 }
 
 func TestDatasourceIndexing(t *testing.T) {
-	reconciler := &GrafanaDatasourceReconciler{
+	r := &GrafanaDatasourceReconciler{
 		Client: cl,
 	}
 
-	t.Run("indexSecretSource returns correct secret references", func(t *testing.T) {
-		ds := &v1beta1.GrafanaDatasource{
+	t.Run("secretIndexer returns correct secret references", func(t *testing.T) {
+		cr := &v1beta1.GrafanaDatasource{
 			Namespace: "test-namespace",
 			Name:      "test-datasource",
 			Spec: v1beta1.GrafanaDatasourceSpec{
@@ -73,15 +102,15 @@ func TestDatasourceIndexing(t *testing.T) {
 			},
 		}
 
-		indexFunc := reconciler.indexSecretSource()
-		result := indexFunc(ds)
+		indexFunc := r.secretIndexer()
+		result := indexFunc(cr)
 
 		expected := []string{"test-namespace/secret1", "test-namespace/secret2"}
 		require.Equal(t, expected, result)
 	})
 
-	t.Run("indexConfigMapSource returns correct configmap references", func(t *testing.T) {
-		ds := &v1beta1.GrafanaDatasource{
+	t.Run("configMapIndexer returns correct configmap references", func(t *testing.T) {
+		cr := &v1beta1.GrafanaDatasource{
 			Namespace: "test-namespace",
 			Name:      "test-datasource",
 			Spec: v1beta1.GrafanaDatasourceSpec{
@@ -105,15 +134,15 @@ func TestDatasourceIndexing(t *testing.T) {
 			},
 		}
 
-		indexFunc := reconciler.indexConfigMapSource()
-		result := indexFunc(ds)
+		indexFunc := r.configMapIndexer()
+		result := indexFunc(cr)
 
 		expected := []string{"test-namespace/configmap1", "test-namespace/configmap2"}
 		require.Equal(t, expected, result)
 	})
 
-	t.Run("indexSecretSource returns empty slice when no secret references", func(t *testing.T) {
-		ds := &v1beta1.GrafanaDatasource{
+	t.Run("secretIndexer returns empty slice when no secret references", func(t *testing.T) {
+		cr := &v1beta1.GrafanaDatasource{
 			Namespace: "test-namespace",
 			Name:      "test-datasource",
 			Spec: v1beta1.GrafanaDatasourceSpec{
@@ -127,14 +156,14 @@ func TestDatasourceIndexing(t *testing.T) {
 			},
 		}
 
-		indexFunc := reconciler.indexSecretSource()
-		result := indexFunc(ds)
+		indexFunc := r.secretIndexer()
+		result := indexFunc(cr)
 
 		require.Empty(t, result)
 	})
 
-	t.Run("indexConfigMapSource returns empty slice when no configmap references", func(t *testing.T) {
-		ds := &v1beta1.GrafanaDatasource{
+	t.Run("configMapIndexer returns empty slice when no configmap references", func(t *testing.T) {
+		cr := &v1beta1.GrafanaDatasource{
 			Namespace: "test-namespace",
 			Name:      "test-datasource",
 			Spec: v1beta1.GrafanaDatasourceSpec{
@@ -148,8 +177,8 @@ func TestDatasourceIndexing(t *testing.T) {
 			},
 		}
 
-		indexFunc := reconciler.indexConfigMapSource()
-		result := indexFunc(ds)
+		indexFunc := r.configMapIndexer()
+		result := indexFunc(cr)
 
 		require.Empty(t, result)
 	})
