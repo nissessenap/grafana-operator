@@ -28,6 +28,7 @@ import (
 	"github.com/spyzhov/ajson"
 
 	genapi "github.com/grafana/grafana-openapi-client-go/client"
+	"github.com/grafana/grafana-openapi-client-go/client/enterprise"
 	grafanaclient "github.com/grafana/grafana-operator/v5/controllers/client"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -196,6 +197,7 @@ func (r *GrafanaDatasourceReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	cr.Status.Hash = hash
 	cr.Status.LastMessage = "" //nolint:staticcheck
 	cr.Status.UID = cr.GetGrafanaUID()
+	cr.Status.CacheManaged = cr.Spec.Cache != nil
 
 	return ctrl.Result{RequeueAfter: r.Cfg.requeueAfter(cr.Spec.ResyncPeriod)}, nil
 }
@@ -323,18 +325,76 @@ func (r *GrafanaDatasourceReconciler) onDatasourceCreated(ctx context.Context, g
 		}
 	}
 
+	if err := r.applyCacheConfig(ctx, gClient, cr, datasource); err != nil {
+		return err
+	}
+
 	// Update grafana instance Status
 	return grafana.AddNamespacedResource(ctx, r.Client, cr, cr.NamespacedResource())
 }
 
+func (r *GrafanaDatasourceReconciler) applyCacheConfig(ctx context.Context, gClient *genapi.GrafanaHTTPAPI, cr *v1beta1.GrafanaDatasource, datasource *models.UpdateDataSourceCommand) error {
+	var dsType *string
+	if datasource.Type != "" {
+		dsType = &datasource.Type
+	}
+
+	cache := cr.Spec.Cache
+	if cache == nil {
+		if !cr.Status.CacheManaged {
+			return nil
+		}
+
+		params := enterprise.NewDisableDataSourceCacheParamsWithContext(ctx).
+			WithDataSourceUID(datasource.UID).
+			WithDataSourceType(dsType)
+
+		_, err := gClient.Enterprise.DisableDataSourceCache(params) //nolint:errcheck
+		if err != nil {
+			return fmt.Errorf("disabling datasource cache: %w", err)
+		}
+
+		return nil
+	}
+
+	params := enterprise.NewSetDataSourceCacheConfigParamsWithContext(ctx).
+		WithDataSourceUID(datasource.UID).
+		WithDataSourceType(dsType).
+		WithBody(&models.CacheConfigSetter{
+			DataSourceUID:  datasource.UID,
+			Enabled:        cache.Enabled,
+			UseDefaultTTL:  cache.UseDefaultTTL,
+			TTLQueriesMs:   cache.TTLQueriesMs,
+			TTLResourcesMs: cache.TTLResourcesMs,
+		})
+
+	_, err := gClient.Enterprise.SetDataSourceCacheConfig(params) //nolint:errcheck
+	if err != nil {
+		return fmt.Errorf("configuring datasource cache: %w", err)
+	}
+
+	return nil
+}
+
+// Exists reports whether the datasource is present in Grafana and returns its remote UID.
+// It matches on UID first and only lists all datasources to match on name when the UID is unknown to Grafana.
 func (r *GrafanaDatasourceReconciler) Exists(gClient *genapi.GrafanaHTTPAPI, uid, name string) (bool, string, error) {
+	_, err := gClient.Datasources.GetDataSourceByUID(uid) //nolint:errcheck
+	if err == nil {
+		return true, uid, nil
+	}
+
+	if IsNotErrorType[*datasources.GetDataSourceByUIDNotFound](err) {
+		return false, "", fmt.Errorf("fetching data source by uid %s: %w", uid, err)
+	}
+
 	items, err := gClient.Datasources.GetDataSources()
 	if err != nil {
 		return false, "", fmt.Errorf("fetching data sources: %w", err)
 	}
 
 	for _, datasource := range items.Payload {
-		if datasource.UID == uid || datasource.Name == name {
+		if datasource.Name == name {
 			return true, datasource.UID, nil
 		}
 	}
@@ -351,13 +411,13 @@ func (r *GrafanaDatasourceReconciler) SetupWithManager(ctx context.Context, mgr 
 
 	// Index the datasources by the Secret references they (may) point at.
 	if err := mgr.GetCache().IndexField(ctx, &v1beta1.GrafanaDatasource{}, secretIndexKey,
-		r.indexSecretSource()); err != nil {
+		r.secretIndexer()); err != nil {
 		return fmt.Errorf("failed setting secret index fields: %w", err)
 	}
 
 	// Index the datasources by the ConfigMap references they (may) point at.
 	if err := mgr.GetCache().IndexField(ctx, &v1beta1.GrafanaDatasource{}, configMapIndexKey,
-		r.indexConfigMapSource()); err != nil {
+		r.configMapIndexer()); err != nil {
 		return fmt.Errorf("failed setting configmap index fields: %w", err)
 	}
 
@@ -367,16 +427,16 @@ func (r *GrafanaDatasourceReconciler) SetupWithManager(ctx context.Context, mgr 
 		)).
 		Watches(
 			&corev1.Secret{},
-			handler.EnqueueRequestsFromMapFunc(r.requestsForChangeByField(secretIndexKey)),
+			handler.EnqueueRequestsFromMapFunc(r.generateRequestsForRelatedCRs(secretIndexKey)),
 		).
 		Watches(
 			&corev1.ConfigMap{},
-			handler.EnqueueRequestsFromMapFunc(r.requestsForChangeByField(configMapIndexKey)),
+			handler.EnqueueRequestsFromMapFunc(r.generateRequestsForRelatedCRs(configMapIndexKey)),
 		).
 		Complete(r)
 }
 
-func (r *GrafanaDatasourceReconciler) indexSecretSource() func(o client.Object) []string {
+func (r *GrafanaDatasourceReconciler) secretIndexer() func(o client.Object) []string {
 	return func(o client.Object) []string {
 		datasource, ok := o.(*v1beta1.GrafanaDatasource)
 		if !ok {
@@ -395,7 +455,7 @@ func (r *GrafanaDatasourceReconciler) indexSecretSource() func(o client.Object) 
 	}
 }
 
-func (r *GrafanaDatasourceReconciler) indexConfigMapSource() func(o client.Object) []string {
+func (r *GrafanaDatasourceReconciler) configMapIndexer() func(o client.Object) []string {
 	return func(o client.Object) []string {
 		datasource, ok := o.(*v1beta1.GrafanaDatasource)
 		if !ok {
@@ -414,7 +474,7 @@ func (r *GrafanaDatasourceReconciler) indexConfigMapSource() func(o client.Objec
 	}
 }
 
-func (r *GrafanaDatasourceReconciler) requestsForChangeByField(indexKey string) handler.MapFunc {
+func (r *GrafanaDatasourceReconciler) generateRequestsForRelatedCRs(indexKey string) handler.MapFunc {
 	return func(ctx context.Context, o client.Object) []reconcile.Request {
 		var list v1beta1.GrafanaDatasourceList
 		if err := r.List(ctx, &list, client.MatchingFields{
@@ -498,6 +558,16 @@ func (r *GrafanaDatasourceReconciler) buildDatasourceModel(ctx context.Context, 
 	// TODO Remove hashing along with the Status.Hash field
 	hash := sha256.New()
 	hash.Write(newBytes)
+
+	// Cache settings are applied through a separate API, but changes to them must still trigger a resync
+	if cr.Spec.Cache != nil {
+		cacheBytes, err := json.Marshal(cr.Spec.Cache)
+		if err != nil {
+			return nil, "", fmt.Errorf("encoding datasource cache config as json: %w", err)
+		}
+
+		hash.Write(cacheBytes)
+	}
 
 	return &res, fmt.Sprintf("%x", hash.Sum(nil)), nil
 }

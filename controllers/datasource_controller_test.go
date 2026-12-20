@@ -2,8 +2,11 @@ package controllers
 
 import (
 	"encoding/json"
+	"net/http/httptest"
 	"testing"
 
+	genapi "github.com/grafana/grafana-openapi-client-go/client"
+	"github.com/grafana/grafana-openapi-client-go/models"
 	"github.com/grafana/grafana-operator/v5/api/v1beta1"
 	grafanaclient "github.com/grafana/grafana-operator/v5/controllers/client"
 	"github.com/grafana/grafana-operator/v5/pkg/tk8s"
@@ -16,7 +19,7 @@ import (
 )
 
 func TestGetDatasourceContent(t *testing.T) {
-	reconciler := &GrafanaDatasourceReconciler{
+	r := &GrafanaDatasourceReconciler{
 		Client: cl,
 	}
 
@@ -34,22 +37,135 @@ func TestGetDatasourceContent(t *testing.T) {
 			},
 		}
 
-		content, hash, err := reconciler.buildDatasourceModel(testCtx, cr)
+		content, hash, err := r.buildDatasourceModel(testCtx, cr)
 		got := content.SecureJSONData["httpHeaderValue1"]
 
 		require.NoError(t, err)
 		assert.NotEmpty(t, hash)
 		assert.Equal(t, want, got)
 	})
+
+	t.Run("cache config changes the hash", func(t *testing.T) {
+		cr := &v1beta1.GrafanaDatasource{
+			Spec: v1beta1.GrafanaDatasourceSpec{
+				Datasource: &v1beta1.GrafanaDatasourceInternal{
+					Name: "prometheus",
+					Type: "prometheus",
+				},
+			},
+		}
+
+		_, withoutCache, err := r.buildDatasourceModel(testCtx, cr)
+		require.NoError(t, err)
+
+		cr.Spec.Cache = &v1beta1.GrafanaDatasourceCache{
+			Enabled:      new(true),
+			TTLQueriesMs: 60000,
+		}
+
+		_, withCache, err := r.buildDatasourceModel(testCtx, cr)
+		require.NoError(t, err)
+		assert.NotEqual(t, withoutCache, withCache)
+
+		cr.Spec.Cache.TTLQueriesMs = 120000
+
+		_, withChangedTTL, err := r.buildDatasourceModel(testCtx, cr)
+		require.NoError(t, err)
+		assert.NotEqual(t, withCache, withChangedTTL)
+	})
+}
+
+var _ = Describe("Datasource reconciler: Exists", func() {
+	t := GinkgoT()
+
+	var gClient *genapi.GrafanaHTTPAPI
+
+	BeforeEach(func() {
+		var err error
+
+		gClient, err = grafanaclient.NewGeneratedGrafanaClient(testCtx, cl, externalGrafanaCr)
+		require.NoError(t, err)
+	})
+
+	create := func(uid, name string) {
+		_, err := gClient.Datasources.AddDataSource(&models.AddDataSourceCommand{ //nolint:errcheck
+			UID:    uid,
+			Name:   name,
+			Type:   "prometheus",
+			Access: "proxy",
+		})
+		require.NoError(t, err)
+
+		DeferCleanup(func() {
+			_, err := gClient.Datasources.DeleteDataSourceByUID(uid) //nolint:errcheck
+			require.NoError(t, err)
+		})
+	}
+
+	r := &GrafanaDatasourceReconciler{}
+
+	It("finds a datasource by uid even when its name differs", func() {
+		create("exists-by-uid", "exists-renamed-in-grafana")
+
+		exists, uid, err := r.Exists(gClient, "exists-by-uid", "exists-by-uid-name")
+		require.NoError(t, err)
+		assert.True(t, exists)
+		assert.Equal(t, "exists-by-uid", uid)
+	})
+
+	It("adopts a datasource by name when the uid is unknown", func() {
+		create("exists-remote-uid", "exists-by-name")
+
+		exists, uid, err := r.Exists(gClient, "exists-unknown-uid", "exists-by-name")
+		require.NoError(t, err)
+		assert.True(t, exists)
+		assert.Equal(t, "exists-remote-uid", uid)
+	})
+
+	It("prefers the uid match over a name match on another datasource", func() {
+		create("exists-uid-wins", "exists-uid-wins")
+		create("exists-name-loses", "exists-shared-name")
+
+		exists, uid, err := r.Exists(gClient, "exists-uid-wins", "exists-shared-name")
+		require.NoError(t, err)
+		assert.True(t, exists)
+		assert.Equal(t, "exists-uid-wins", uid)
+	})
+
+	It("reports a missing datasource", func() {
+		exists, uid, err := r.Exists(gClient, "exists-missing-uid", "exists-missing-name")
+		require.NoError(t, err)
+		assert.False(t, exists)
+		assert.Empty(t, uid)
+	})
+
+	It("returns an error instead of reporting missing when Grafana fails", func() {
+		exists, uid, err := r.Exists(unreachableGrafanaClient(), "exists-by-uid", "exists-by-uid-name")
+		require.ErrorContains(t, err, "fetching data source by uid")
+		assert.False(t, exists)
+		assert.Empty(t, uid)
+	})
+})
+
+// unreachableGrafanaClient returns a client for an address nothing listens on, so every request fails without a 404.
+func unreachableGrafanaClient() *genapi.GrafanaHTTPAPI {
+	ts := httptest.NewServer(nil)
+	ts.Close()
+
+	return genapi.NewHTTPClientWithConfig(nil, &genapi.TransportConfig{
+		Schemes:  []string{"http"},
+		Host:     ts.Listener.Addr().String(),
+		BasePath: "/api",
+	})
 }
 
 func TestDatasourceIndexing(t *testing.T) {
-	reconciler := &GrafanaDatasourceReconciler{
+	r := &GrafanaDatasourceReconciler{
 		Client: cl,
 	}
 
-	t.Run("indexSecretSource returns correct secret references", func(t *testing.T) {
-		ds := &v1beta1.GrafanaDatasource{
+	t.Run("secretIndexer returns correct secret references", func(t *testing.T) {
+		cr := &v1beta1.GrafanaDatasource{
 			Namespace: "test-namespace",
 			Name:      "test-datasource",
 			Spec: v1beta1.GrafanaDatasourceSpec{
@@ -73,15 +189,15 @@ func TestDatasourceIndexing(t *testing.T) {
 			},
 		}
 
-		indexFunc := reconciler.indexSecretSource()
-		result := indexFunc(ds)
+		indexFunc := r.secretIndexer()
+		result := indexFunc(cr)
 
 		expected := []string{"test-namespace/secret1", "test-namespace/secret2"}
 		require.Equal(t, expected, result)
 	})
 
-	t.Run("indexConfigMapSource returns correct configmap references", func(t *testing.T) {
-		ds := &v1beta1.GrafanaDatasource{
+	t.Run("configMapIndexer returns correct configmap references", func(t *testing.T) {
+		cr := &v1beta1.GrafanaDatasource{
 			Namespace: "test-namespace",
 			Name:      "test-datasource",
 			Spec: v1beta1.GrafanaDatasourceSpec{
@@ -105,15 +221,15 @@ func TestDatasourceIndexing(t *testing.T) {
 			},
 		}
 
-		indexFunc := reconciler.indexConfigMapSource()
-		result := indexFunc(ds)
+		indexFunc := r.configMapIndexer()
+		result := indexFunc(cr)
 
 		expected := []string{"test-namespace/configmap1", "test-namespace/configmap2"}
 		require.Equal(t, expected, result)
 	})
 
-	t.Run("indexSecretSource returns empty slice when no secret references", func(t *testing.T) {
-		ds := &v1beta1.GrafanaDatasource{
+	t.Run("secretIndexer returns empty slice when no secret references", func(t *testing.T) {
+		cr := &v1beta1.GrafanaDatasource{
 			Namespace: "test-namespace",
 			Name:      "test-datasource",
 			Spec: v1beta1.GrafanaDatasourceSpec{
@@ -127,14 +243,14 @@ func TestDatasourceIndexing(t *testing.T) {
 			},
 		}
 
-		indexFunc := reconciler.indexSecretSource()
-		result := indexFunc(ds)
+		indexFunc := r.secretIndexer()
+		result := indexFunc(cr)
 
 		require.Empty(t, result)
 	})
 
-	t.Run("indexConfigMapSource returns empty slice when no configmap references", func(t *testing.T) {
-		ds := &v1beta1.GrafanaDatasource{
+	t.Run("configMapIndexer returns empty slice when no configmap references", func(t *testing.T) {
+		cr := &v1beta1.GrafanaDatasource{
 			Namespace: "test-namespace",
 			Name:      "test-datasource",
 			Spec: v1beta1.GrafanaDatasourceSpec{
@@ -148,8 +264,8 @@ func TestDatasourceIndexing(t *testing.T) {
 			},
 		}
 
-		indexFunc := reconciler.indexConfigMapSource()
-		result := indexFunc(ds)
+		indexFunc := r.configMapIndexer()
+		result := indexFunc(cr)
 
 		require.Empty(t, result)
 	})

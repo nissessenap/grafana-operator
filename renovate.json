@@ -6,6 +6,8 @@
   "ignorePresets": [":maintainLockFilesWeekly"],
   "ignoreDeps": [
     "ghcr.io/grafana/grafana-operator",
+    "github.com/grafana/grafana/apps/folder",
+    "github.com/grafana/grafana/pkg/apimachinery",
     "github.com/openshift/api"
   ],
   "ignorePaths": [
@@ -19,6 +21,12 @@
       "matchManagers": ["github-actions"],
       "matchUpdateTypes": ["minor", "patch", "digest"],
       "groupName": "github-actions (non-major)"
+    },
+    {
+      "matchManagers": ["gomod"],
+      "matchDepNames": ["go"],
+      "matchDepTypes": ["golang"],
+      "rangeStrategy": "bump"
     },
     {
       "matchManagers": ["gomod"],
@@ -42,6 +50,12 @@
         "norwoodj/helm-docs"
       ],
       "addLabels": ["release-ignore"]
+    },
+    {
+      "matchPackageNames": [
+        "docker.io/grafana/grafana"
+      ],
+      "groupName": "grafana image"
     }
   ],
   "customManagers": [
